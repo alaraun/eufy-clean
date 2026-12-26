@@ -201,6 +201,11 @@ _SETUP_HANDSHAKE_RETRY_DELAY = 2.0
 # Days of a schedule created without any.
 _NEW_SCHEDULE_DAYS = "Every day"
 
+# Commands that change the stored map.
+_MAP_EDIT_COMMANDS = frozenset(
+    {"set_nogo_zones", "set_room_custom", "set_custom_clean", "set_room_order", "rename_room"}
+)
+
 # Undocumented; every combination is tried, the winner memoized.
 _TIMER_CLIENTS = ("tuya_thing_client", "tuya_client")
 _TIMER_PARAM_SHAPES = ("biz_device", "dev", "biz")
@@ -663,6 +668,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         one) for per-model encodings such as the room order.
         """
         if self.api_type == "legacy":
+            if command in _MAP_EDIT_COMMANDS and not self._map_edits_safe:
+                _LOGGER.warning("map test: %s is off in this test version", command)
+                return {}
             if command == "zone_clean" and "zones_cm" in kwargs:
                 kwargs["zones"] = self._zone_quads_to_blob_units(
                     kwargs.pop("zones_cm")
@@ -673,6 +681,15 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         return build_command(
             command, api_type=self.api_type, tuya_transport=self.tuya_transport, **kwargs
         )
+
+    @property
+    def _map_edits_safe(self) -> bool:
+        """False where the map is read without the zones and room settings it carries.
+
+        Edits replace the stored ones, so they would erase what was not read. An
+        empty model is a robot that was not recognised.
+        """
+        return self.device_model[:5] not in ("", "T2261", "T2262")
 
     @property
     def tuya_transport(self) -> bool:
@@ -1348,6 +1365,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
     async def async_refresh_legacy_map(self, map_id: int | None = None) -> bool:
         """Fetch this legacy device's map from Tuya cloud storage."""
         if self._ensure_map_storage() is None:
+            if self.api_type == "legacy":
+                _LOGGER.warning("map test: no Tuya session, map not asked for")
             return False
 
         # The guard must span the INSTALL too, or a concurrent trigger installs
@@ -3162,7 +3181,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
     @property
     def nogo_zones_supported(self) -> bool:
         """Whether ``async_set_nogo_zones`` can write to this device."""
-        return self.api_type == "legacy"
+        return self.api_type == "legacy" and self._map_edits_safe
 
     async def async_set_nogo_zones(
         self,

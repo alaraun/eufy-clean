@@ -39,6 +39,10 @@ _MAP_FILE_RE = re.compile(r"(?:^|/)(\d+)-(show_map|map)_(\d+)$")
 _EXTEND_MAP_RE = re.compile(r"MAP_(\d+)", re.IGNORECASE)
 _LAYOUT_SUFFIX = "layout/lay.bin"
 
+# Layers the X8 test asks for: the base map and the room names.
+_TEST_MEDIA_LAYERS = ("2", "106")
+_KEY_NAME_RE = re.compile(r"[A-Za-z_]{1,40}")
+
 # The SDK renames some of these on the way through; accept every spelling.
 _ALIASES = {
     "access_key": ("ak", "accessKey", "accessKeyId", "accessId"),
@@ -49,6 +53,34 @@ _ALIASES = {
     "region": ("region", "regionId"),
     "path": ("path", "filePath", "key", "objectKey", "url", "fileUrl", "name", "file"),
 }
+
+
+def _shape(payload: Any) -> str:
+    """Key names and value types of a response, never a value."""
+    if isinstance(payload, dict):
+        return "{%s}" % ", ".join(
+            f"{key if _KEY_NAME_RE.fullmatch(str(key)) else '?'}: "
+            + (_shape(value) if isinstance(value, (dict, list)) else type(value).__name__)
+            for key, value in payload.items()
+        )
+    if isinstance(payload, list):
+        rows = f" of {_shape(payload[0])}" if payload and isinstance(payload[0], dict) else ""
+        return f"list[{len(payload)}]{rows}"
+    return type(payload).__name__
+
+
+def _header_hex(blob: bytes) -> str:
+    """The map header, unless the body is text: that could hold an id."""
+    head = blob[:28]
+    if not head:
+        return "is empty"
+    return "has text" if re.search(rb"[ -~]{8}", head) else head.hex()
+
+
+def _error_name(err: Exception) -> str:
+    """The error's class and gateway code, without its message."""
+    code = getattr(err, "status", None) or getattr(err, "code", "")
+    return f"{type(err).__name__} {code}".strip()
 
 
 def _pick(source: Any, field: str) -> str:
@@ -72,6 +104,8 @@ class StorageConfig:
     bucket: str
     endpoint: str
     region: str
+    # Folder of the device's current map; not every response names it.
+    common_path: str = ""
 
     @property
     def valid(self) -> bool:
@@ -87,6 +121,8 @@ class StorageConfig:
         for candidate in (payload, payload.get("data"), payload.get("config"), payload.get("result")):
             if not isinstance(candidate, dict):
                 continue
+            path_config = candidate.get("pathConfig")
+            common = path_config.get("common") if isinstance(path_config, dict) else None
             config = cls(
                 access_key=_pick(candidate, "access_key"),
                 secret_key=_pick(candidate, "secret_key"),
@@ -95,6 +131,7 @@ class StorageConfig:
                 endpoint=_pick(candidate, "endpoint"),
                 # Tuya sets region to the endpoint host, not an AWS region.
                 region=_pick(candidate, "region") or _pick(candidate, "endpoint"),
+                common_path=common.strip("/") if isinstance(common, str) else "",
             )
             if config.valid:
                 return config
@@ -265,6 +302,7 @@ class TuyaMapStorage:
         self._probe = TuyaCallProbe("Tuya storage")
         # Listing version the last fetch was served from, for change detection.
         self.last_map_version: str | None = None
+        self._media_logged = False
 
     def _invalidate_config(self) -> None:
         """Drop the cached S3 credentials so the next fetch refreshes them."""
@@ -278,12 +316,22 @@ class TuyaMapStorage:
         payload_data = {"devId": device_id, "type": "Common"} if device_id else None
 
         async def attempt(version: str) -> StorageConfig | None:
-            payload = await self._client.request(
-                "smartlife.m.dev.storage.config.get",
-                data=payload_data,
-                version=version,
-            )
+            try:
+                payload = await self._client.request(
+                    "smartlife.m.dev.storage.config.get",
+                    data=payload_data,
+                    version=version,
+                )
+            except Exception as err:
+                _LOGGER.warning(
+                    "map test: storage config %s failed: %s", version, _error_name(err)
+                )
+                raise
             config = StorageConfig.from_response(payload)
+            if config is None or not config.common_path:
+                _LOGGER.warning(
+                    "map test: storage config %s -> %s", version, _shape(payload)
+                )
             if config is None:
                 _LOGGER.debug("Storage config (v%s) had no usable credentials", version)
             return config
@@ -299,17 +347,64 @@ class TuyaMapStorage:
 
     async def _list_files(self, device_id: str) -> list[Any]:
         async def attempt(version: str) -> list[Any] | None:
-            listing = await self._client.request(
-                "tuya.m.dev.common.file.list",
-                data={"devId": device_id, "offset": 0, "limit": 8, "fileType": "collect_recode"},
-                version=version,
-            )
-            return _file_entries(listing) or None
+            try:
+                listing = await self._client.request(
+                    "tuya.m.dev.common.file.list",
+                    data={"devId": device_id, "offset": 0, "limit": 8, "fileType": "collect_recode"},
+                    version=version,
+                )
+            except Exception as err:
+                _LOGGER.warning(
+                    "map test: file.list %s failed: %s", version, _error_name(err)
+                )
+                raise
+            entries = _file_entries(listing)
+            if not entries:
+                _LOGGER.warning("map test: file.list %s -> %s", version, _shape(listing))
+            return entries or None
 
         entries, _ = await self._probe.run(
             f"file.list:{device_id}", _API_VERSIONS, attempt
         )
         return entries or []
+
+    async def _log_media_layers(self, device_id: str) -> None:
+        """Log, once, whether the device answers the per-layer map calls."""
+        if self._media_logged:
+            return
+        self._media_logged = True
+
+        async def ask(name: str, data: dict[str, Any]) -> Any:
+            try:
+                answer = await self._client.request(
+                    f"tuya.m.device.media.{name}",
+                    data={"devId": device_id, **data},
+                    version="3.0",
+                )
+            except Exception as err:  # noqa: BLE001 - a diagnostic never fails the fetch
+                _LOGGER.warning(
+                    "map test: media.%s %s failed: %s",
+                    name, data.get("mapId", ""), _error_name(err),
+                )
+                return None
+            rows = answer.get("dataList") if isinstance(answer, dict) else None
+            size = sum(len(str(row)) for row in rows) if isinstance(rows, list) else 0
+            _LOGGER.warning(
+                "map test: media.%s %s -> %s, %d chars",
+                name, data.get("mapId", ""), _shape(answer), size,
+            )
+            return answer
+
+        latest = await ask("latest", {"start": "", "size": 500})
+        record = latest.get("subRecordId") if isinstance(latest, dict) else None
+        for layer in _TEST_MEDIA_LAYERS:
+            await ask(
+                "detail",
+                {
+                    "mapId": layer, "start": "0", "size": 3000, "datatype": "0",
+                    "subRecordId": str(record if record is not None else 1),
+                },
+            )
 
     async def async_map_version(
         self, device_id: str, map_id: int | None = None
@@ -328,23 +423,32 @@ class TuyaMapStorage:
     ) -> TuyaMap | None:
         """Download and parse the device's current map, or None."""
         entries = await self._list_files(device_id)
-        if not entries:
-            _LOGGER.debug("No stored files listed for %s", device_id)
-            return None
-
         path = choose_map_path(entries, map_id)
-        if path is None:
-            _LOGGER.debug("No map file among %d stored entries for %s", len(entries), device_id)
-            return None
+        unlisted = path is None
+        if unlisted:
+            await self._log_media_layers(device_id)
 
         config = await self._get_config(device_id)
         if config is None:
             _LOGGER.debug("No storage credentials; cannot download %s", path)
+            if unlisted:
+                _LOGGER.warning("map test: no storage credentials")
             return None
+        if path is None:
+            _LOGGER.warning(
+                "map test: %d listed files, none a map; storage path %s",
+                len(entries), "given" if config.common_path else "missing",
+            )
+            if not config.common_path:
+                return None
+            # The current map is not always listed.
+            path = f"{config.common_path}/{_LAYOUT_SUFFIX}"
 
         url = _sigv4_presign(config, path)
         try:
             async with self._websession.get(url, timeout=_DOWNLOAD_TIMEOUT) as resp:
+                if unlisted or resp.status != 200:
+                    _LOGGER.warning("map test: map download HTTP %s", resp.status)
                 if resp.status != 200:
                     _LOGGER.debug(
                         "Map download for %s returned HTTP %s", device_id, resp.status
@@ -365,7 +469,12 @@ class TuyaMapStorage:
                         )
                         return None
                 blob = bytes(body)
+                if unlisted:
+                    _LOGGER.warning(
+                        "map test: map file %d bytes, header %s", len(blob), _header_hex(blob)
+                    )
         except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("map test: map download failed: %s", _error_name(err))
             _LOGGER.debug("Map download for %s failed: %s", device_id, err)
             return None
 
@@ -377,7 +486,15 @@ class TuyaMapStorage:
                 parsed = parse_map_blob(blob)
         except TuyaMapError as err:
             _LOGGER.debug("Map blob for %s is unparsable: %s", device_id, err)
+            _LOGGER.warning(
+                "map test: map file not readable: %s, header %s", err, _header_hex(blob)
+            )
             return None
+        if unlisted:
+            _LOGGER.warning(
+                "map test: map loaded, room id/cells %s",
+                [(room.id, room.cell_count) for room in parsed.rooms],
+            )
 
         # Off the listing already in hand: no second file-list call.
         self.last_map_version = map_version_token(entries, map_id)

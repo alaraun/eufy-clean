@@ -148,6 +148,31 @@ def test_rejects_non_map_input():
         parse_map_blob(b"definitely not a map")
 
 
+def old_header_blob(rows: list[bytes], trailer: bytes = b"") -> bytes:
+    """The magic-less X8 layout: header at 0 with a dock cell, rows bottom-up."""
+    raw = b"".join(rows) + trailer
+    block = lz4_literals(raw)
+    return (
+        struct.pack(">HBBHHHHhh", 7, 1, 0, len(rows[0]), len(rows), 64, 128, 2, 1)
+        + struct.pack(">II", len(block), len(raw))
+        + block
+    )
+
+
+def test_reads_the_old_header_without_magic():
+    rows = [b"\x00\x00\xff", b"\x04\x04\x04"]
+    parsed = parse_map_blob(old_header_blob(rows, trailer=bytes([5, 0, 1, 0, 0, 4, 6, 1, 0, 3, 65])))
+    assert (parsed.map_id, parsed.width, parsed.height) == (7, 3, 2)
+    assert (parsed.origin_x, parsed.origin_y) == (64, 128)
+    assert parsed.grid == rows[1] + rows[0]
+    assert [(room.id, room.name, room.cell_count) for room in parsed.rooms] == [(0, "", 2), (1, "", 3)]
+
+
+def test_rejects_a_long_blob_that_is_no_map():
+    with pytest.raises(TuyaMapError):
+        parse_map_blob(b"<?xml version='1.0'?><Error>AccessDenied</Error>" * 2)
+
+
 def test_rejects_truncated_header():
     with pytest.raises(TuyaMapError, match="truncated"):
         parse_map_blob(b"0pam" + b"\x00" * 4)

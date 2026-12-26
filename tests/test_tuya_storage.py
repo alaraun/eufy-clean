@@ -3,7 +3,9 @@
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 
+import aiohttp
 import pytest
+from yarl import URL
 
 from custom_components.robovac_mqtt.api import tuya_storage
 from custom_components.robovac_mqtt.api.tuya_storage import (
@@ -15,8 +17,14 @@ from custom_components.robovac_mqtt.api.tuya_storage import (
     choose_map_path,
     map_version_token,
 )
+from custom_components.robovac_mqtt.api.tuya_thing import TuyaThingError
 
-from .test_tuya_map import build_blob, room_name_section, simple_grid
+from .test_tuya_map import (
+    build_blob,
+    old_header_blob,
+    room_name_section,
+    simple_grid,
+)
 
 PREFIX = "7ffa93-100000001-0102030405060708090a/common"
 
@@ -505,3 +513,185 @@ async def test_fetch_parses_through_the_executor_when_one_is_supplied():
     storage._run_in_executor = fake_executor
     assert await storage.async_fetch_map("dev1", 3) is not None
     assert used.get("called") is True
+
+
+# ── Current map without a listing ───────────────────────────────────
+
+
+UNLISTED_CONFIG = {
+    "ak": "secret-ak", "sk": "secret-sk", "token": "secret-token", "bucket": "B",
+    "endpoint": "E", "pathConfig": {"common": f"/{PREFIX}/"},
+}
+
+
+def with_media(storage, answer):
+    """Let the fake client answer the media calls with ``answer``."""
+    inner = storage._client.request.side_effect
+
+    async def request(action, data=None, version="1.0"):
+        if action.startswith("tuya.m.device.media."):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return await inner(action, data, version)
+
+    storage._client.request = AsyncMock(side_effect=request)
+    return storage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listing",
+    [{"datas": []}, {"dataList": []}, {"datas": [{"path": f"{PREFIX}/thumbnail.jpg"}]}, RuntimeError("no")],
+    ids=["empty", "other-shape", "no-map", "refused"],
+)
+async def test_fetch_downloads_the_unlisted_current_map(listing, caplog):
+    storage = with_media(
+        make_storage(
+            listing=listing,
+            storage_config=UNLISTED_CONFIG,
+            blob=old_header_blob([b"\x00\x00\xff", b"\x04\x04\x04"]),
+        ),
+        {"subRecordId": 9, "dataList": ["secret-room"], "secret-123": 1},
+    )
+    parsed = await storage.async_fetch_map("secret-device")
+    assert parsed is not None and [room.id for room in parsed.rooms] == [0, 1]
+    url = urlparse(storage._websession.get.call_args.args[0])
+    assert url.path == f"/{PREFIX}/layout/lay.bin"
+    details = [
+        call.kwargs["data"]
+        for call in storage._client.request.call_args_list
+        if call.args[0] == "tuya.m.device.media.detail"
+    ]
+    assert [(d["mapId"], d["subRecordId"]) for d in details] == [("2", "9"), ("106", "9")]
+
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("map test:")]
+    assert any("map loaded" in line for line in lines)
+    assert "secret" not in "\n".join(lines) and PREFIX not in "\n".join(lines)
+
+    await storage.async_fetch_map("secret-device")
+    calls = [c.args[0] for c in storage._client.request.call_args_list]
+    assert calls.count("tuya.m.device.media.latest") == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_media_calls_do_not_stop_the_fetch():
+    storage = with_media(
+        make_storage(listing={"datas": []}, storage_config=UNLISTED_CONFIG, blob=sample_blob()),
+        RuntimeError("refused"),
+    )
+    assert await storage.async_fetch_map("dev1") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_config", [None, {}, {"common": ""}, {"common": 3}, "x"])
+async def test_no_download_when_the_config_names_no_folder(path_config):
+    storage = with_media(
+        make_storage(
+            listing={"datas": []},
+            storage_config={**UNLISTED_CONFIG, "pathConfig": path_config},
+            blob=sample_blob(),
+        ),
+        None,
+    )
+    assert await storage.async_fetch_map("dev1") is None
+    storage._websession.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_listed_map_makes_no_test_calls(caplog):
+    storage = make_storage(
+        listing={"datas": [{"path": f"{PREFIX}/100-show_map_3"}]},
+        storage_config=UNLISTED_CONFIG,
+        blob=sample_blob(),
+    )
+    assert await storage.async_fetch_map("dev1", 3) is not None
+    assert "map test" not in caplog.text
+    assert "show_map_3" in storage._websession.get.call_args.args[0]
+
+
+# ── What the map test lines may say ─────────────────────────────────
+
+
+def map_test_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("map test:")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["list", "config", "media", "download"])
+async def test_a_failure_is_named_without_its_message(where, caplog):
+    """An aiohttp error carries the signed URL, a gateway message the device id."""
+    url = URL(f"https://B.E/{PREFIX}?X-Amz-Signature=secret-sign")
+    error = (
+        aiohttp.ClientResponseError(aiohttp.RequestInfo(url, "GET", {}, url), (), status=500)
+        if where == "download"
+        else TuyaThingError("PERMISSION_DENIED", "no access to secret-device")
+    )
+    storage = with_media(
+        make_storage(
+            listing=error if where == "list" else {"datas": []},
+            storage_config=error if where == "config" else UNLISTED_CONFIG,
+            blob=old_header_blob([b"\x00\x04"]),
+        ),
+        error if where == "media" else None,
+    )
+    if where == "download":
+        storage._websession.get = MagicMock(side_effect=error)
+    await storage.async_fetch_map("secret-device")
+    text = "\n".join(map_test_lines(caplog))
+    assert f"failed: {type(error).__name__} {'500' if where == 'download' else 'PERMISSION_DENIED'}" in text
+    assert "secret" not in text and PREFIX not in text and "X-Amz" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_config_without_a_folder_shows_its_key_names(caplog):
+    answer = {**UNLISTED_CONFIG, "pathConfig": {"other": "secret-path"}}
+    storage = with_media(make_storage(listing={"datas": []}, storage_config=answer), None)
+    assert await storage.async_fetch_map("dev1") is None
+    text = "\n".join(map_test_lines(caplog))
+    assert "pathConfig: {other: str}" in text
+    assert "secret" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"devId":"secret-device-0123456789"}',
+        b'{\n  "devId": "secret-device-0123456789"\n}',
+        b'\xef\xbb\xbf{"devId":"secret-device-0123456789"}',
+    ],
+    ids=["one-line", "pretty", "bom"],
+)
+async def test_a_text_body_is_not_logged(body, caplog):
+    storage = with_media(
+        make_storage(
+            listing={"datas": []}, storage_config=UNLISTED_CONFIG,
+            blob=body,
+        ),
+        None,
+    )
+    assert await storage.async_fetch_map("dev1") is None
+    text = "\n".join(map_test_lines(caplog))
+    assert "header has text" in text
+    assert b"secret".hex() not in text
+
+
+@pytest.mark.asyncio
+async def test_a_listed_map_that_does_not_load_is_named(caplog):
+    storage = make_storage(
+        listing={"datas": [{"path": f"{PREFIX}/100-show_map_3"}]},
+        storage_config=UNLISTED_CONFIG, blob=b"\x01" * 50,
+    )
+    assert await storage.async_fetch_map("dev1") is None
+    assert any("not readable" in line for line in map_test_lines(caplog))
+
+
+@pytest.mark.asyncio
+async def test_a_map_header_is_logged(caplog):
+    blob = old_header_blob([b"\x00\x04"])
+    storage = with_media(
+        make_storage(listing={"datas": []}, storage_config=UNLISTED_CONFIG, blob=blob), None
+    )
+    assert await storage.async_fetch_map("dev1") is not None
+    assert f"header {blob[:28].hex()}" in caplog.text

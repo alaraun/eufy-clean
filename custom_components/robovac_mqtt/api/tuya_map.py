@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -304,17 +305,20 @@ def parse_map_blob(data: bytes) -> TuyaMap:
     """Parse a Tuya ``0pam`` map blob.
 
     Accepts the bare layout file and a clean-record file carrying the 64-byte ASCII
-    record header. Raises :class:`TuyaMapError` on anything unparsable.
+    record header, plus the older X8 layout: no magic, header at 0, a dock cell
+    before the lengths, rows stored bottom-up. Raises :class:`TuyaMapError` on
+    anything unparsable.
     """
     offset = data.find(MAGIC, 0, RECORD_HEADER_LEN + len(MAGIC))
-    if offset < 0:
+    legacy_header = offset < 0
+    if legacy_header and len(data) < HEADER_LEN:
         raise TuyaMapError("not a Tuya map blob (no '0pam' magic)")
-    body = data[offset:]
+    body = data if legacy_header else data[offset:]
     if len(body) < HEADER_LEN:
         raise TuyaMapError("truncated Tuya map header")
 
     map_id, version, map_type, width, height, origin_x, origin_y = struct.unpack(
-        ">HBBHHHH", body[4:16]
+        ">HBBHHHH", body[:12] if legacy_header else body[4:16]
     )
     compressed_len, decompressed_len = struct.unpack(">II", body[16:HEADER_LEN])
 
@@ -349,7 +353,16 @@ def parse_map_blob(data: bytes) -> TuyaMap:
         )
 
     grid = raw[:cells]
-    sections = _split_sections(raw[cells:])
+    if legacy_header:
+        _LOGGER.warning(
+            "map test: old header, %dx%d origin %d,%d dock %s, cells %s, trailer %d bytes",
+            width, height, origin_x, origin_y, struct.unpack(">hh", body[12:16]),
+            Counter(grid).most_common(12), len(raw) - cells,
+        )
+        # Flipped to the row order the magic layout uses.
+        grid = b"".join(grid[row * width : (row + 1) * width] for row in range(height - 1, -1, -1))
+    # The old layout's trailer is not decoded.
+    sections = {} if legacy_header else _split_sections(raw[cells:])
 
     names = {}
     if TAG_ROOM_NAME in sections:

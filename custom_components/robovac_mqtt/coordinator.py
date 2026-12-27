@@ -84,6 +84,7 @@ from .api.tuya_mqtt import (
     MMI_PARAM,
     MMI_ROOM,
     MMI_ROOM_NAME,
+    MMI_ROTATION,
     MMI_VIRTUAL_WALL,
     TuyaMobileMQTT,
     build_connect_params,
@@ -91,11 +92,13 @@ from .api.tuya_mqtt import (
     decode_dock_pose,
     decode_forbidden_zones,
     decode_map_param,
+    decode_map_rotation,
     decode_room_clean_order,
     decode_room_custom,
     decode_room_names,
     decode_room_polygons,
     decode_virtual_walls,
+    mmi_frame_body,
     random_device_id44,
 )
 from .api.tuya_storage import TuyaMapStorage
@@ -171,6 +174,8 @@ _RESTRICTED_LABELS = {
 }
 # A failed send re-logins; cap retries to avoid a storm.
 _LEGACY_MAP_KEEPALIVE_MAX_FAILURES = 3
+# Idle keepalive ticks that ask a robot for its live map data, then one that only reports.
+_LIVE_MAP_ASKS = 3
 
 # Asked from the robot STOPPING; `cid` misses rewrites.
 _LEGACY_MAP_POST_CLEAN_CHECKS = (timedelta(seconds=90), timedelta(minutes=30))
@@ -568,6 +573,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         # DPS 121 keepalive; renews the live pose/trail window.
         self._map_keepalive_cancel: CALLBACK_TYPE | None = None
         self._map_keepalive_failures: int = 0
+        # X8 test: idle ticks used, and the live channels already logged.
+        self._live_map_ticks: int = 0
+        self._live_channels_logged: set[tuple[int | None, bool]] = set()
         self._map_freshness_cancels: list[CALLBACK_TYPE] = []
         self._map_freshness_failures: int = 0
         # None is 'unknown', not 'unchanged'.
@@ -1437,6 +1445,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self.api_type != "legacy":
             return
         thing = getattr(self.eufy_login, "tuya_thing_client", None)
+        if thing is None and not self._map_edits_safe:
+            _LOGGER.warning("map test: no live stream, the Tuya login is missing")
         if thing is None or self._is_closing():
             return
         try:
@@ -1448,6 +1458,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                           self.device_name, exc_info=True)
         if self._is_closing():
             return
+        if self._tuya_mqtt is None and not self._map_edits_safe:
+            _LOGGER.warning("map test: the live stream did not start")
         # Armed even after a failure: this timer is the only retry.
         if self._tuya_mqtt_refresh_cancel is None:
             self._tuya_mqtt_refresh_cancel = async_track_time_interval(
@@ -1492,6 +1504,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 on_pose=self._on_legacy_pose_threadsafe,
                 on_trail=self._on_legacy_trail_threadsafe,
                 on_meta=self._on_legacy_meta_threadsafe,
+                on_frame=None if self._map_edits_safe else self._log_live_frame,
             )
             self._tuya_mqtt.start()
         if self._map_keepalive_cancel is None:
@@ -1612,6 +1625,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self.data.activity != "cleaning":
             # Re-arm: the cap stops a storm, it is not an off switch.
             self._map_keepalive_failures = 0
+            await self._async_ask_live_map()
             return
         if self._map_keepalive_failures >= _LEGACY_MAP_KEEPALIVE_MAX_FAILURES:
             return
@@ -1633,6 +1647,63 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             )
             return
         self._map_keepalive_failures = 0
+
+    async def _async_ask_live_map(self) -> None:
+        """Ask an idle X8 for its live map data, which carries the room names.
+
+        Waits for the map: live data that arrives before it is dropped.
+        """
+        stream = self._tuya_mqtt
+        if (
+            self._map_edits_safe
+            or stream is None
+            or self._map_data is None
+            or self._live_map_ticks > _LIVE_MAP_ASKS
+        ):
+            return
+        self._live_map_ticks += 1
+        _LOGGER.warning(
+            "map test: live stream connect code %s, subscribed %s, %d messages, %d names",
+            stream.connack_rc, stream.subscribed, stream.frames, len(self._legacy_room_names),
+        )
+        if self._live_map_ticks > _LIVE_MAP_ASKS or not stream.subscribed:
+            return
+        if getattr(self.eufy_login, "tuya_client", None) is None:
+            _LOGGER.warning("map test: live map data not asked for, no cloud client")
+            return
+        command = build_map_keepalive(self.device_id, self.tuya_schema)
+        if not command:
+            _LOGGER.warning("map test: this robot has no request for live map data")
+            return
+        try:
+            await self.eufy_login.sendCloudCommand(self.device_id, command)
+        except Exception as err:  # noqa: BLE001 - a diagnostic never breaks the stream
+            # The message can hold the device id.
+            _LOGGER.warning("map test: asking for live map data failed: %s", type(err).__name__)
+            return
+        _LOGGER.warning("map test: asked for live map data")
+
+    def _log_live_frame(self, payload: bytes) -> None:
+        """Log each live channel once, without its content (network thread)."""
+        frame = mmi_frame_body(payload)
+        channel, body = (frame[0], frame[2]) if frame else (None, b"")
+        if (channel, bool(body)) in self._live_channels_logged:
+            return
+        self._live_channels_logged.add((channel, bool(body)))
+        if channel is None:
+            _LOGGER.warning("map test: live message of unknown form, %d bytes", len(payload))
+            return
+        detail = ""
+        try:
+            if channel == MMI_ROOM_NAME:
+                detail = f", names for rooms {sorted(decode_room_names(body))}"
+            elif channel == MMI_ROTATION:
+                detail = f", map turned by {decode_map_rotation(body)} mrad"
+        except ValueError:
+            detail = ", not readable"
+        _LOGGER.warning(
+            "map test: live channel 0x%02x, %d bytes%s", channel, len(body), detail
+        )
 
     def _on_legacy_pose_threadsafe(self, x: int, y: int, theta: int) -> None:
         """paho network-thread callback → marshal onto the event loop."""
@@ -1815,6 +1886,11 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return False
         if live != self._map_frame_divergence:
             self._map_frame_divergence = live
+            if not self._map_edits_safe:
+                _LOGGER.warning(
+                    "map test: live map differs from the file: size %s, origin %s",
+                    live[:2] != held[:2], live[2:] != held[2:],
+                )
             _LOGGER.debug(
                 "%s: live map param %s != held %s (activity %s)",
                 self.device_name, live, held, self.data.activity,

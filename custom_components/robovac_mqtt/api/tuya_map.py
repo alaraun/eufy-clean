@@ -318,7 +318,7 @@ def parse_map_blob(data: bytes) -> TuyaMap:
         raise TuyaMapError("truncated Tuya map header")
 
     map_id, version, map_type, width, height, origin_x, origin_y = struct.unpack(
-        ">HBBHHHH", body[:12] if legacy_header else body[4:16]
+        ">HBBHHhh", body[:12] if legacy_header else body[4:16]
     )
     compressed_len, decompressed_len = struct.unpack(">II", body[16:HEADER_LEN])
 

@@ -69,6 +69,7 @@ MMI_POSE = 0x6C
 MMI_CUSTOM_ROOM = 0x70
 MMI_CUSTOM_ROOMS_ENABLED = 0x71
 MMI_GLOBAL_ROOM = 0x73
+MMI_ROTATION = 0x74
 MMI_DOCK_POSE = 0x75
 
 _MMI_HEADER = 23  # 55aa .. channel@10, clear_type@11, offset@17, nbytes@21, body@23
@@ -203,7 +204,8 @@ def decode_room_names(body: bytes) -> dict[int, str]:
     for rec in _records(body):
         fields = _parse_fields(rec)
         name = fields.get(2, [b""])[0]
-        if not isinstance(name, bytes):
+        # A room without a name keeps its "Room N".
+        if not isinstance(name, bytes) or not name:
             continue
         room_id = fields.get(1, [0])[0]
         if not isinstance(room_id, int):
@@ -333,10 +335,27 @@ def decode_virtual_walls(body: bytes) -> list[list[tuple[int, int]]]:
     return _decode_point_records(body, 2)
 
 
+def _signed16(value: int) -> int:
+    """The low 16 bits of ``value`` as a signed number."""
+    return ((value + 0x8000) & 0xFFFF) - 0x8000
+
+
+def decode_map_rotation(body: bytes) -> int | None:
+    """Decode 0x74: how far the app turns the map, in mrad. No turn is an empty message."""
+    if not body.strip(b"\x00"):
+        return 0
+    for rec in _records(body):
+        value = _parse_fields(rec).get(1, [None])[0]
+        if isinstance(value, int):
+            return decode_zigzag(value)
+    return None
+
+
 def decode_map_param(body: bytes) -> dict[str, int] | None:
     """Decode 0x64 ``PARAM``: map dims, origin and dock as six LE uint32.
 
-    Not protobuf; origin/dock are 0.5 cm offsets from the top-left cell.
+    Not protobuf; origin/dock are 0.5 cm offsets from the top-left cell. The map
+    file holds the same origin as a signed 16-bit value, so it is read as one here.
     """
     if len(body) < 24:
         return None
@@ -344,8 +363,8 @@ def decode_map_param(body: bytes) -> dict[str, int] | None:
     return {
         "width": values[0],
         "height": values[1],
-        "origin_x": values[2],
-        "origin_y": values[3],
+        "origin_x": _signed16(values[2]),
+        "origin_y": _signed16(values[3]),
         "dock_x": values[4],
         "dock_y": values[5],
     }
@@ -493,7 +512,9 @@ class TuyaMobileMQTT:
 
     def _handle_subscribe(self, client, userdata, mid, reason_codes=None, properties=None):
         """Record the SUBACK; CONNACK rc=0 alone only proves authentication."""
-        self.subscribed = True
+        self.subscribed = not any(
+            getattr(code, "is_failure", False) for code in reason_codes or ()
+        )
         _LOGGER.debug("Tuya mobile-MQTT SUBACK for %s", self._params.sub_topic)
 
     def _handle_message(self, client, userdata, msg):

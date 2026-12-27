@@ -148,12 +148,14 @@ def test_rejects_non_map_input():
         parse_map_blob(b"definitely not a map")
 
 
-def old_header_blob(rows: list[bytes], trailer: bytes = b"") -> bytes:
+def old_header_blob(
+    rows: list[bytes], trailer: bytes = b"", origin: tuple[int, int] = (64, 128)
+) -> bytes:
     """The magic-less X8 layout: header at 0 with a dock cell, rows bottom-up."""
     raw = b"".join(rows) + trailer
     block = lz4_literals(raw)
     return (
-        struct.pack(">HBBHHHHhh", 7, 1, 0, len(rows[0]), len(rows), 64, 128, 2, 1)
+        struct.pack(">HBBHHhhhh", 7, 1, 0, len(rows[0]), len(rows), *origin, 2, 1)
         + struct.pack(">II", len(block), len(raw))
         + block
     )
@@ -166,6 +168,13 @@ def test_reads_the_old_header_without_magic():
     assert (parsed.origin_x, parsed.origin_y) == (64, 128)
     assert parsed.grid == rows[1] + rows[0]
     assert [(room.id, room.name, room.cell_count) for room in parsed.rooms] == [(0, "", 2), (1, "", 3)]
+
+
+def test_the_origin_can_be_negative():
+    parsed = parse_map_blob(old_header_blob([b"\x00\x00"], origin=(-120, -300)))
+    assert (parsed.origin_x, parsed.origin_y) == (-120, -300)
+    blob = build_blob(grid=simple_grid(10, 8, {}), width=10, height=8, origin=(-120 & 0xFFFF, 64))
+    assert (parse_map_blob(blob).origin_x, parse_map_blob(blob).origin_y) == (-120, 64)
 
 
 def test_rejects_a_long_blob_that_is_no_map():

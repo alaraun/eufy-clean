@@ -129,6 +129,21 @@ unnamed room displays `Room <ID>`. Doorway boundaries can briefly resolve to
 After switching maps, the position can remain in the previous coordinate frame
 until the robot moves and re-localizes.
 
+#### Robots on the Tuya cloud
+
+Legacy robots such as the X8, X8 Hybrid and X8 Pro also get these where the robot's own
+data point list has them: BoostIQ, voice volume, water level, clean type, water tank,
+mop and Wi-Fi signal.
+
+On the X8 (T2262) and X8 Hybrid (T2261) the room names, the rotation set in the eufy app
+and the stored no-go zones and walls arrive only while the robot is moving, so they show
+after the first clean. Until then no-go zones, walls and per-room settings cannot be
+saved, because a save replaces all that the robot stores. The same applies after you
+change them in the eufy app, and after a map operation while Home Assistant was off.
+Before each save the Tuya cloud is asked for changes made in the app; without an answer
+nothing is saved. With the local transport these two models still read consumables and
+app changes from the cloud every 30 s, because the robot does not send them on the LAN.
+
 ### Accessory Reset Buttons
 Dedicated reset buttons for each consumable (filter, side brush, rolling brush, sensors, mop, cleaning tray).
 

@@ -111,6 +111,11 @@ async def async_get_config_entry_diagnostics(
                     "rooms": len(coordinator.data.rooms or []),
                     "live_room_settings": len(coordinator._legacy_room_custom),
                     "custom_clean_enabled": coordinator.legacy_custom_clean_enabled,
+                    # without layers in the map file, zones and room settings can
+                    # be written only while their channels are in "known_layers"
+                    "map_file_has_layers": coordinator._map_has_layers,
+                    "known_layers": sorted(coordinator._live_layers.known),
+                    "map_rotation": coordinator._legacy_rotation,
                 },
             }
         )

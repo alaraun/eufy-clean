@@ -35,6 +35,7 @@ from .const import (
 )
 from .coordinator import EufyCleanCoordinator
 from .entity import filter_supported_entities
+from .legacy_settings import legacy_setting_entities, unread_setting_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,6 +94,8 @@ async def async_setup_entry(
             SuctionLevelSelectEntity(coordinator),
             CleaningPatternSelectEntity(coordinator),
         ]
+
+        entities.extend(legacy_setting_entities(coordinator, "select"))
 
         if coordinator.api_type in (API_TYPE_SCALAR, API_TYPE_LEGACY):
             candidates.append(RoboVacScheduleSelectEntity(coordinator))
@@ -158,7 +161,8 @@ async def async_setup_entry(
         hass,
         config_entry.entry_id,
         coordinators,
-        added_unique_ids={e.unique_id for e in entities if e.unique_id},
+        added_unique_ids={e.unique_id for e in entities if e.unique_id}
+        | unread_setting_ids(coordinators),
         platform="select",
     )
 

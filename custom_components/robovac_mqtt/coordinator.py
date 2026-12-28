@@ -8,7 +8,7 @@ import math
 import re
 import time
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
@@ -44,13 +44,22 @@ from .api.legacy_commands import (
     build_map_keepalive,
 )
 from .api.legacy_parser import (
+    _decode_raw_json,
     encode_legacy_loops,
     parse_legacy_schedules,
     update_state_legacy,
 )
+from .api.live_layers import ROOM_LAYERS, ZONE_LAYERS, LiveLayers
 from .api.local_tuya import LocalTuyaClient, LocalTuyaError
 from .api.map_geometry import build_map_static
 from .api.map_render import render_map
+from .api.map_rotation import (
+    device_size,
+    from_device,
+    rotate_map_data,
+    rotation_degrees,
+    to_device,
+)
 from .api.map_stream import (
     _TUYA_UNITS_PER_CELL,
     MapData,
@@ -74,6 +83,7 @@ from .api.parser_scalar import (
     schedule_entry_to_scalar_raw,
 )
 from .api.tuya_cloud import TuyaCallProbe
+from .api.tuya_map import TuyaMap
 from .api.tuya_mqtt import (
     MMI_BAN_MOP_ZONES,
     MMI_CUSTOM_ROOM,
@@ -100,6 +110,7 @@ from .api.tuya_mqtt import (
     decode_virtual_walls,
     mmi_frame_body,
     random_device_id44,
+    record_count,
 )
 from .api.tuya_storage import TuyaMapStorage
 from .auth_store import AuthStore, async_create_session_replaced_issue
@@ -119,10 +130,12 @@ from .const import (
     DOMAIN,
     LEGACY_CLEAN_SPEEDS,
     LEGACY_DPS_MAP,
+    LEGACY_MAP_ID_DPS,
     LEGACY_ROOM_DEFAULT_FAN,
     LEGACY_ROOM_DEFAULT_WATER,
     LEGACY_ROOM_FAN_LEVELS,
     LEGACY_ROOM_WATER_LEVELS,
+    LEGACY_SETTING_CODES,
     WORK_STATE_REMOTE_CTRL,
     is_s1_pro,
 )
@@ -165,6 +178,8 @@ _TUYA_SESSION_REFRESH_INTERVAL = timedelta(minutes=90)
 _TUYA_SESSION_MIN_AGE = _TUYA_SESSION_REFRESH_INTERVAL.total_seconds() / 2
 # The publish window decays mid-clean; only cloud contact renews it.
 _LEGACY_MAP_KEEPALIVE_INTERVAL = timedelta(seconds=30)
+# The cloud read of a LAN robot whose map file has no layers.
+_CLOUD_ONLY_INTERVAL = timedelta(seconds=30)
 # Activities whose 0x67 frames are live trail, not a replay.
 _LEGACY_TRAIL_ACTIVITIES = ("cleaning", "returning")
 _RESTRICTED_LABELS = {
@@ -174,8 +189,14 @@ _RESTRICTED_LABELS = {
 }
 # A failed send re-logins; cap retries to avoid a storm.
 _LEGACY_MAP_KEEPALIVE_MAX_FAILURES = 3
-# Idle keepalive ticks that ask a robot for its live map data, then one that only reports.
-_LIVE_MAP_ASKS = 3
+# How long a DPS 124 report may be the answer to our own map operation: longer than
+# two cloud polls. The robot answers once.
+_OWN_MAP_OPERATION_WINDOW = 90.0
+# ...and how long a further one may, once an earlier one is answered.
+_OWN_MAP_OPERATION_NEXT = 40.0
+# When to read the answer to our own save; the robot gives it within about 6 s. Until
+# it is read, an edit made in the app looks the same.
+_OWN_MAP_OPERATION_READ_DELAY = 8.0
 
 # Asked from the robot STOPPING; `cid` misses rewrites.
 _LEGACY_MAP_POST_CLEAN_CHECKS = (timedelta(seconds=90), timedelta(minutes=30))
@@ -206,14 +227,17 @@ _SETUP_HANDSHAKE_RETRY_DELAY = 2.0
 # Days of a schedule created without any.
 _NEW_SCHEDULE_DAYS = "Every day"
 
-# Commands that change the stored map.
-_MAP_EDIT_COMMANDS = frozenset(
-    {"set_nogo_zones", "set_room_custom", "set_custom_clean", "set_room_order", "rename_room"}
-)
+# Commands that replace a whole stored layer, by the layers they replace.
+_REPLACED_LAYERS = {"set_nogo_zones": ZONE_LAYERS, "set_room_custom": ROOM_LAYERS}
 
 # Undocumented; every combination is tried, the winner memoized.
 _TIMER_CLIENTS = ("tuya_thing_client", "tuya_client")
 _TIMER_PARAM_SHAPES = ("biz_device", "dev", "biz")
+
+
+def _turned_map_data(tuya_map: TuyaMap, rotation: int) -> MapData:
+    """The renderable map, turned; per-cell work for the executor."""
+    return rotate_map_data(map_data_from_tuya_map(tuya_map), rotation)
 
 
 def _version_token_mtime(token: str | None) -> float | None:
@@ -542,8 +566,23 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._legacy_dock_pose: dict[str, int] | None = None
         # Last dock cell the STREAM placed; never the blob copy.
         self._legacy_dock_cell: tuple[float, float] | None = None
-        # {channel: (shapes, epoch_s)}; a re-fetch must not revert an edit.
+        # {channel: (shapes in blob units, epoch_s)}; a re-fetch must not revert an
+        # edit, and world cm would shift when the map grows or turns.
         self._legacy_live_geometry: dict[int, tuple[list[Any], float]] = {}
+        self._live_layers = LiveLayers()
+        # False while the map file in use holds the grid only.
+        self._map_has_layers: bool = True
+        self._blob_map_id: int | None = None
+        # Degrees clockwise the robot wants its map shown.
+        self._legacy_rotation: int = 0
+        self._clean_started_ts: float = 0.0
+        # Unanswered: (method, monotonic time until which a report may answer it)
+        self._own_map_operations: list[tuple[str | None, float]] = []
+        self._own_map_operation_sent: float = 0.0
+        self._own_map_operation_answered: bool = False
+        self._cloud_only_cancel: CALLBACK_TYPE | None = None
+        self._cloud_only_failures: int = 0
+        self._cloud_only_next: float = 0.0
         self._legacy_map_param: dict[str, int] | None = None
         # The device's own 0x64 (w, h, origin_x, origin_y) while it differs from
         # ours; live coordinates difference against it.
@@ -574,7 +613,6 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._map_keepalive_cancel: CALLBACK_TYPE | None = None
         self._map_keepalive_failures: int = 0
         # X8 test: idle ticks used, and the live channels already logged.
-        self._live_map_ticks: int = 0
         self._live_channels_logged: set[tuple[int | None, bool]] = set()
         self._map_freshness_cancels: list[CALLBACK_TYPE] = []
         self._map_freshness_failures: int = 0
@@ -667,6 +705,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             # Nothing reported yet (e.g. just after setup): the user's only
             # per-map line is a better guess than the first-map default.
             return next(iter(self.map_id_overrides.values()))
+        if not self._map_has_layers and self._blob_map_id is not None:
+            return self._blob_map_id
         return reported or 1
 
     def build_device_command(self, command: str, **kwargs: Any) -> dict[str, Any]:
@@ -676,8 +716,11 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         one) for per-model encodings such as the room order.
         """
         if self.api_type == "legacy":
-            if command in _MAP_EDIT_COMMANDS and not self._map_edits_safe:
-                _LOGGER.warning("map test: %s is off in this test version", command)
+            if not self._layers_known(_REPLACED_LAYERS.get(command, frozenset())):
+                _LOGGER.warning(
+                    "%s: %s not sent, the robot has not reported what it stores",
+                    self.device_name, command,
+                )
                 return {}
             if command == "zone_clean" and "zones_cm" in kwargs:
                 kwargs["zones"] = self._zone_quads_to_blob_units(
@@ -691,13 +734,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         )
 
     @property
-    def _map_edits_safe(self) -> bool:
-        """False where the map is read without the zones and room settings it carries.
+    def _logs_map_test(self) -> bool:
+        """Whether this robot writes the ``map test:`` lines."""
+        return self.device_model[:5] in ("", "T2261", "T2262")
 
-        Edits replace the stored ones, so they would erase what was not read. An
-        empty model is a robot that was not recognised.
+    def _layers_known(self, layers: frozenset[int]) -> bool:
+        """Whether every one of ``layers`` is known as the robot stores it.
+
+        A map file with layers carries them all; without, the live stream must
+        have delivered each, since a write erases what was not read.
         """
-        return self.device_model[:5] not in ("", "T2261", "T2262")
+        return self._map_has_layers or layers <= self._live_layers.known
 
     @property
     def tuya_transport(self) -> bool:
@@ -737,14 +784,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if md is None:
             return []
         res = md.resolution or 5
+        _, height = device_size(md)
         out: list[list[tuple[int, int]]] = []
         for quad in quads_cm:
             corners: list[tuple[int, int]] = []
             for wx, wy in quad:
-                col = (wx - md.origin_x) / res
-                row_stored = (wy - md.origin_y) / res
+                col, row_stored = to_device(
+                    md, ((wx - md.origin_x) / res, (wy - md.origin_y) / res), edge=True
+                )
                 bx = col * _TUYA_UNITS_PER_CELL - md.origin_x
-                by = (md.height - 1 - row_stored) * _TUYA_UNITS_PER_CELL - md.origin_y
+                by = (height - 1 - row_stored) * _TUYA_UNITS_PER_CELL - md.origin_y
                 corners.append((round(bx), round(by)))
             out.append(corners)
         return out
@@ -764,19 +813,26 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         return self._previous_trail
 
     def _blob_units_to_shapes_cm(
-        self, shapes: list[list[tuple[int, int]]]
+        self, shapes: list[list[tuple[int, int]]], md: MapData | None = None
     ) -> list[list[tuple[float, float]]]:
-        """The map blob's 0.5 cm frame -> world cm, for geometry pushed live."""
-        md = self._map_data
+        """The map blob's 0.5 cm frame -> world cm of ``md``, or of the held map."""
+        md = md or self._map_data
         if md is None:
             return []
         res = md.resolution or 5
+        _, height = device_size(md)
         out: list[list[tuple[float, float]]] = []
         for shape in shapes:
             points: list[tuple[float, float]] = []
             for bx, by in shape:
-                column = (bx + md.origin_x) / _TUYA_UNITS_PER_CELL
-                row = md.height - 1 - (by + md.origin_y) / _TUYA_UNITS_PER_CELL
+                column, row = from_device(
+                    md,
+                    (
+                        (bx + md.origin_x) / _TUYA_UNITS_PER_CELL,
+                        height - 1 - (by + md.origin_y) / _TUYA_UNITS_PER_CELL,
+                    ),
+                    edge=True,
+                )
                 points.append(
                     (md.origin_x + column * res, md.origin_y + row * res)
                 )
@@ -1395,6 +1451,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         tuya_map = await storage.async_fetch_map(self.device_id, map_id)
         if tuya_map is None or self._is_closing():
             return False
+        if (
+            not tuya_map.has_layers
+            and storage.last_map_version is None
+            and self._map_data is not None
+            and self._map_version
+        ):
+            _LOGGER.debug(
+                "%s: kept the listed map over a file without names and zones",
+                self.device_name,
+            )
+            return False
 
         # With no cid yet, arm the adopt flag or the first reads as a change.
         if self.data.map_id:
@@ -1404,9 +1471,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             self._adopt_next_map_cid = True
         # Seed change-detection from the listing served here.
         # Per-cell Python; keep it off the event loop.
-        map_data = await self.hass.async_add_executor_job(map_data_from_tuya_map, tuya_map)
+        map_data = await self.hass.async_add_executor_job(
+            _turned_map_data, tuya_map, self._legacy_rotation
+        )
         if self._is_closing():
             return False
+        # The angle can change while the grid is built.
+        map_data = rotate_map_data(map_data, self._legacy_rotation)
+        if not tuya_map.has_layers and self._blob_map_id not in (None, tuya_map.map_id):
+            self._forget_live_map_data()
+        self._blob_map_id = tuya_map.map_id
+        self._map_has_layers = tuya_map.has_layers
         self._map_version = storage.last_map_version
         self._set_map_data(map_data)
         # The blob has no outlines; a re-fetch would drop the stream's.
@@ -1420,13 +1495,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         # ...but stale once 0x75 arrives, and the pose hangs off it.
         self._apply_legacy_dock_pose()
         rooms = tuya_map.as_entity_rooms()
+        if self._live_rooms_are_newer_than_blob():
+            rooms = self._merge_live_rooms(rooms)
         if rooms != self.data.rooms:
             self.data = replace(self.data, rooms=rooms)
             self.async_update_listeners()
             async_dispatcher_send(self.hass, f"{DOMAIN}_{self.device_id}_rooms_updated")
         # Also carried live by 0x71; the newer wins.
-        if self.legacy_custom_clean_enabled is None or (
-            not self._live_rooms_are_newer_than_blob()
+        if tuya_map.has_layers and (
+            self.legacy_custom_clean_enabled is None
+            or not self._live_rooms_are_newer_than_blob()
         ):
             self.legacy_custom_clean_enabled = tuya_map.custom_clean_enabled
         # ...and its rows and names can lag, like the zones.
@@ -1444,8 +1522,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         """Start the Tuya mobile-MQTT subscriber for the live robot pose."""
         if self.api_type != "legacy":
             return
+        if (
+            self.connection_type == "local"
+            and self._cloud_only_cancel is None
+            and not self._is_closing()
+        ):
+            self._cloud_only_cancel = async_track_time_interval(
+                self.hass, self._async_poll_cloud_only, _CLOUD_ONLY_INTERVAL
+            )
         thing = getattr(self.eufy_login, "tuya_thing_client", None)
-        if thing is None and not self._map_edits_safe:
+        if thing is None and self._logs_map_test:
             _LOGGER.warning("map test: no live stream, the Tuya login is missing")
         if thing is None or self._is_closing():
             return
@@ -1458,7 +1544,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                           self.device_name, exc_info=True)
         if self._is_closing():
             return
-        if self._tuya_mqtt is None and not self._map_edits_safe:
+        if self._tuya_mqtt is None and self._logs_map_test:
             _LOGGER.warning("map test: the live stream did not start")
         # Armed even after a failure: this timer is the only retry.
         if self._tuya_mqtt_refresh_cancel is None:
@@ -1498,13 +1584,15 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 await self.hass.async_add_executor_job(previous.stop)
                 if self._is_closing():
                     return False
+            self._live_layers.interrupted()
             self._tuya_mqtt_sid = thing.sid
             self._tuya_mqtt = TuyaMobileMQTT(
                 params,
                 on_pose=self._on_legacy_pose_threadsafe,
                 on_trail=self._on_legacy_trail_threadsafe,
                 on_meta=self._on_legacy_meta_threadsafe,
-                on_frame=None if self._map_edits_safe else self._log_live_frame,
+                on_frame=self._log_live_frame if self._logs_map_test else None,
+                on_connect_result=self._on_tuya_mqtt_connect_threadsafe,
             )
             self._tuya_mqtt.start()
         if self._map_keepalive_cancel is None:
@@ -1513,6 +1601,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 _LEGACY_MAP_KEEPALIVE_INTERVAL,
             )
         return True
+
+    def _on_tuya_mqtt_connect_threadsafe(self, _rc: int) -> None:
+        """paho network-thread callback: a burst cut by the reconnect proves nothing."""
+        self.hass.loop.call_soon_threadsafe(self._live_layers.interrupted)
 
     def _follow_tuya_session(self, thing: Any) -> None:
         """Reconnect the subscriber whenever the shared Thing session changes sid."""
@@ -1602,6 +1694,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             )
             await self.async_refresh_legacy_map()
             return
+        if version is None and not self._map_has_layers:
+            # The robot lists no map file, so nothing tells whether it changed.
+            await self.async_refresh_legacy_map()
+            return
         if version is None or version == self._map_version:
             _LOGGER.debug(
                 "%s: map freshness tick — %s (cid %s); no download",
@@ -1625,7 +1721,6 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self.data.activity != "cleaning":
             # Re-arm: the cap stops a storm, it is not an off switch.
             self._map_keepalive_failures = 0
-            await self._async_ask_live_map()
             return
         if self._map_keepalive_failures >= _LEGACY_MAP_KEEPALIVE_MAX_FAILURES:
             return
@@ -1647,41 +1742,6 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             )
             return
         self._map_keepalive_failures = 0
-
-    async def _async_ask_live_map(self) -> None:
-        """Ask an idle X8 for its live map data, which carries the room names.
-
-        Waits for the map: live data that arrives before it is dropped.
-        """
-        stream = self._tuya_mqtt
-        if (
-            self._map_edits_safe
-            or stream is None
-            or self._map_data is None
-            or self._live_map_ticks > _LIVE_MAP_ASKS
-        ):
-            return
-        self._live_map_ticks += 1
-        _LOGGER.warning(
-            "map test: live stream connect code %s, subscribed %s, %d messages, %d names",
-            stream.connack_rc, stream.subscribed, stream.frames, len(self._legacy_room_names),
-        )
-        if self._live_map_ticks > _LIVE_MAP_ASKS or not stream.subscribed:
-            return
-        if getattr(self.eufy_login, "tuya_client", None) is None:
-            _LOGGER.warning("map test: live map data not asked for, no cloud client")
-            return
-        command = build_map_keepalive(self.device_id, self.tuya_schema)
-        if not command:
-            _LOGGER.warning("map test: this robot has no request for live map data")
-            return
-        try:
-            await self.eufy_login.sendCloudCommand(self.device_id, command)
-        except Exception as err:  # noqa: BLE001 - a diagnostic never breaks the stream
-            # The message can hold the device id.
-            _LOGGER.warning("map test: asking for live map data failed: %s", type(err).__name__)
-            return
-        _LOGGER.warning("map test: asked for live map data")
 
     def _log_live_frame(self, payload: bytes) -> None:
         """Log each live channel once, without its content (network thread)."""
@@ -1718,10 +1778,15 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         """
         if self._map_data is None or self._map_data.dock_pixel is None:
             return None
-        dock_col, dock_row = self._map_data.dock_pixel
+        dock_col, dock_row = to_device(self._map_data, self._map_data.dock_pixel)
         off_col, off_row = _LEGACY_POSE_DOCK_OFFSET
-        px = dock_col + off_col + x / _TUYA_UNITS_PER_CELL
-        py = dock_row + off_row - y / _TUYA_UNITS_PER_CELL
+        px, py = from_device(
+            self._map_data,
+            (
+                dock_col + off_col + x / _TUYA_UNITS_PER_CELL,
+                dock_row + off_row - y / _TUYA_UNITS_PER_CELL,
+            ),
+        )
         if 0 <= px < self._map_data.width and 0 <= py < self._map_data.height:
             return px, py
         return None
@@ -1751,8 +1816,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         """Consume a map-metadata frame from the ``m/m/i`` stream."""
         if self._map_data is None or self._is_closing():
             return
+        if not body:
+            self._live_layers.marker(channel)
+            return
         try:
-            if channel == MMI_ROOM_NAME:
+            if channel == MMI_ROTATION:
+                self._apply_legacy_rotation(decode_map_rotation(body))
+            elif channel == MMI_ROOM_NAME:
                 names = decode_room_names(body)
                 # Room id 0 is real: test the dict, not a key's truthiness.
                 if names:
@@ -1766,7 +1836,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     # The map layer is not the room LIST; renames reach both.
                     self._apply_legacy_rooms()
             elif channel == MMI_CUSTOM_ROOM:
-                self._remember_legacy_room_custom(decode_room_custom(body))
+                custom = decode_room_custom(body)
+                complete = len(custom) == record_count(body)
+                self._live_layers.data(channel, complete)
+                if complete and not self._map_has_layers:
+                    # A room left out has no settings of its own any more.
+                    self._drop_room_settings(keep=custom)
+                self._remember_legacy_room_custom(custom)
             elif channel == MMI_GLOBAL_ROOM:
                 # 0x73 carries only {roomId, cleanOrder}: never replace.
                 self._remember_legacy_room_custom({
@@ -1800,6 +1876,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 if dock is not None:
                     self._legacy_dock_pose = dock
                     self._apply_legacy_dock_pose()
+                self._finish_live_burst()
             elif channel == MMI_PARAM:
                 param = decode_map_param(body)
                 if param is not None:
@@ -1807,9 +1884,188 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     # _legacy_live_cell differences against this frame.
                     self._apply_legacy_dock_pose()
                     self._check_legacy_map_param()
+            self._schedule_map_state_save()
         except Exception:  # noqa: BLE001
             _LOGGER.debug("legacy meta: channel 0x%02x failed for %s",
                           channel, self.device_name, exc_info=True)
+
+    def _apply_legacy_rotation(self, theta_mrad: int | None) -> None:
+        """Turn the held map to the angle the robot stores for it."""
+        if theta_mrad is None or self._map_data is None:
+            return
+        self._legacy_rotation = rotation_degrees(theta_mrad)
+        if self._map_data.rotation == self._legacy_rotation:
+            return
+        self._set_map_data(rotate_map_data(self._map_data, self._legacy_rotation))
+        self._rerender_map()
+
+    def _finish_live_burst(self) -> None:
+        """Take a channel that sent a marker but no data as empty.
+
+        Only for a map file without layers: elsewhere the file says what is stored.
+        """
+        empty = self._live_layers.end_of_burst()
+        md = self._map_data
+        if md is None or self._map_has_layers:
+            return
+        changed = False
+        for channel in empty & ZONE_LAYERS:
+            self._legacy_live_geometry[channel] = ([], time.time())
+            changed |= self._install_restricted_geometry(md, channel, [])
+        if empty & ROOM_LAYERS:
+            self._drop_room_settings()
+        if changed:
+            self._notify_map_geometry()
+            self._rerender_map()
+        if self._logs_map_test:
+            _LOGGER.warning(
+                "map test: live map data complete, zones known %s, room settings"
+                " known %s; %d no-go, %d no-mop, %d walls",
+                self._layers_known(ZONE_LAYERS), self._layers_known(ROOM_LAYERS),
+                len(md.forbidden_zones), len(md.ban_mop_zones), len(md.virtual_walls),
+            )
+        # Entities offer zone edits by this state.
+        self.async_update_listeners()
+
+    def _drop_room_settings(self, keep: Container[int] = ()) -> None:
+        """Unset suction, water and passes of the rooms; the caller merges ``keep``."""
+        unset = {"fan_speed": -1, "water_level": -1, "clean_times": 0}
+        for row in self._legacy_room_custom.values():
+            row.update(unset)
+        rooms = [
+            room if room.get("id") in keep else {**room, **unset}
+            for room in self.data.rooms
+        ]
+        if rooms != self.data.rooms:
+            self.data = replace(self.data, rooms=rooms)
+            self.async_update_listeners()
+            async_dispatcher_send(
+                self.hass, f"{DOMAIN}_{self.device_id}_rooms_updated"
+            )
+
+    def _forget_live_map_data(self) -> None:
+        """Drop live data of the previous map; what this clean sent is the new one's."""
+        # No start time: the clean began before this start, so nothing is its own.
+        since = (
+            self._clean_started_ts or math.inf
+            if self.data.activity in _ACTIVE_ACTIVITIES else math.inf
+        )
+        if self._legacy_rooms_ts < since:
+            self._legacy_room_names = {}
+            self._legacy_room_custom = {}
+            self._legacy_rooms_ts = 0.0
+            self.legacy_custom_clean_enabled = None
+            self._live_layers.forget(ROOM_LAYERS)
+        stale = {
+            channel for channel, (_, learned_at) in self._legacy_live_geometry.items()
+            if learned_at < since
+        }
+        for channel in stale:
+            del self._legacy_live_geometry[channel]
+        self._live_layers.forget(frozenset(stale))
+        self._legacy_room_polygons = {}
+
+    def _legacy_setting_changed(self, dps: dict[str, Any]) -> bool:
+        """Whether ``dps`` changes a value a legacy setting entity shows."""
+        return self.api_type == "legacy" and any(
+            self.tuya_schema.get(dps_id, {}).get("code") in LEGACY_SETTING_CODES
+            and self.data.raw_dps.get(dps_id) != value
+            for dps_id, value in dps.items()
+        )
+
+    async def _async_read_cloud_only(self, *, force: bool = False) -> bool:
+        """Read what the LAN socket does not carry: map operations, map id, wear.
+
+        Returns whether the cloud answered.
+        """
+        try:
+            dps = await self.eufy_login.getCloudDevice(self.device_id, force=force)
+        except Exception as err:  # noqa: BLE001 - the caller decides what a miss means
+            _LOGGER.debug("%s: cloud record not read: %s", self.device_name, err)
+            return False
+        if not dps or self._is_closing():
+            return False
+        self._cloud_only_failures, self._cloud_only_next = 0, 0.0
+        wanted = {
+            LEGACY_DPS_MAP["MAP_OPERATIONS"],
+            LEGACY_MAP_ID_DPS,
+            next(
+                (dps_id for dps_id, desc in self.tuya_schema.items()
+                 if desc.get("code") == "consumables"),
+                LEGACY_DPS_MAP["CONSUMABLES"],
+            ),
+        }
+        fields = {key: value for key, value in dps.items() if key in wanted}
+        # First on its own: _handle_dps logs a value it cannot parse and stops there.
+        self._follow_map_operation(fields)
+        self._handle_dps(fields)
+        return True
+
+    async def _async_read_own_answer(self) -> None:
+        """Read the answer to our own save before an edit in the app can hide it."""
+        await asyncio.sleep(_OWN_MAP_OPERATION_READ_DELAY)
+        if self._is_closing() or not await self._async_read_cloud_only(force=True):
+            return
+        since_last = time.monotonic() - self._own_map_operation_sent
+        if self._own_map_operation_answered and since_last >= _OWN_MAP_OPERATION_READ_DELAY:
+            # Quick saves can share one visible answer, so wait for no more.
+            self._own_map_operations = []
+
+    async def _async_poll_cloud_only(self, _now: Any = None) -> None:
+        """The regular cloud read of a LAN robot whose map file has no layers."""
+        if self.connection_type != "local" or self._map_has_layers:
+            return
+        if time.monotonic() < self._cloud_only_next:
+            return
+        if await self._async_read_cloud_only():
+            return
+        # A failed read can log in again; back off to avoid a storm.
+        self._cloud_only_failures += 1
+        self._cloud_only_next = time.monotonic() + min(
+            30.0 * 2 ** min(self._cloud_only_failures, 4),
+            _MAX_BACKOFF_INTERVAL.total_seconds(),
+        )
+
+    async def _async_confirm_layers(self, layers: frozenset[int]) -> None:
+        """Before a write that replaces ``layers``: were they changed elsewhere?
+
+        Raises HomeAssistantError if so, or if the cloud cannot tell.
+        """
+        if self._map_has_layers:
+            return
+        if not await self._async_read_cloud_only(force=True):
+            raise HomeAssistantError(
+                f"Nothing was saved on {self.device_name}: could not check for changes"
+                " made in the eufy app, which a save would erase. Try again later"
+            )
+        if not self._layers_known(layers):
+            raise HomeAssistantError(
+                f"Nothing was saved on {self.device_name}: its map was changed in the"
+                " eufy app. The current state arrives at the start of the next clean"
+            )
+
+    def _follow_map_operation(self, dps: dict[str, Any]) -> None:
+        """Notice a map edit made elsewhere, after which our copy may be old."""
+        if self.api_type != "legacy" or LEGACY_DPS_MAP["MAP_OPERATIONS"] not in dps:
+            return
+        now = time.monotonic()
+        waiting = [op for op in self._own_map_operations if op[1] >= now]
+        before = set(self._live_layers.known)
+        answered = self._live_layers.map_operation(
+            dps[LEGACY_DPS_MAP["MAP_OPERATIONS"]],
+            own_methods=[method for method, _ in waiting],
+        )
+        if answered is not None:
+            self._own_map_operation_answered = True
+            # Only the newest answer shows, so earlier ones will not come.
+            waiting = [
+                (method, min(until, now + _OWN_MAP_OPERATION_NEXT))
+                for method, until in waiting[answered + 1:]
+            ]
+        self._own_map_operations = waiting
+        self._schedule_map_state_save()
+        if before != self._live_layers.known and not self._map_has_layers:
+            self.async_update_listeners()
 
     def _legacy_live_cell(self, x: int, y: int) -> tuple[int, int] | None:
         """A live map-relative 0.5 cm coordinate as a cell of the grid we HOLD.
@@ -1824,10 +2080,15 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         param = self._legacy_map_param
         d_x = (md.origin_x - param["origin_x"]) if param else 0
         d_y = (md.origin_y - param["origin_y"]) if param else 0
-        return (
-            round((x + d_x) / _TUYA_UNITS_PER_CELL),
-            md.height - 1 - round((y + d_y) / _TUYA_UNITS_PER_CELL),
+        _, height = device_size(md)
+        col, row = from_device(
+            md,
+            (
+                round((x + d_x) / _TUYA_UNITS_PER_CELL),
+                height - 1 - round((y + d_y) / _TUYA_UNITS_PER_CELL),
+            ),
         )
+        return int(col), int(row)
 
     def _apply_legacy_dock_pose(self) -> bool:
         """Place the dock from the LIVE 0x75 frame instead of the blob's stale copy.
@@ -1880,13 +2141,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if md is None or param is None:
             return False
         live = (param["width"], param["height"], param["origin_x"], param["origin_y"])
-        held = (md.width, md.height, md.origin_x, md.origin_y)
+        held = (*device_size(md), md.origin_x, md.origin_y)
         if live == held:
             self._map_frame_divergence = None
             return False
         if live != self._map_frame_divergence:
             self._map_frame_divergence = live
-            if not self._map_edits_safe:
+            if self._logs_map_test:
                 _LOGGER.warning(
                     "map test: live map differs from the file: size %s, origin %s",
                     live[:2] != held[:2], live[2:] != held[2:],
@@ -1914,12 +2175,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         """Re-project the cached 0x65 room outlines onto the current ``MapData``."""
         if self._map_data is None or not self._legacy_room_polygons:
             return False
-        self._map_data.room_polygons = room_polygons_to_cells(
+        md = self._map_data
+        cells = room_polygons_to_cells(
             self._legacy_room_polygons,
-            origin_x=self._map_data.origin_x,
-            origin_y=self._map_data.origin_y,
-            height=self._map_data.height,
+            origin_x=md.origin_x,
+            origin_y=md.origin_y,
+            height=device_size(md)[1],
         )
+        md.room_polygons = {
+            rid: [from_device(md, point, edge=True) for point in poly]
+            for rid, poly in cells.items()
+        }
         self._notify_map_geometry()
         return True
 
@@ -1936,14 +2202,26 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
 
     def _apply_legacy_rooms(self) -> bool:
         """Merge the live room tables (0x6a / 0x70 / 0x73) into ``data.rooms``."""
+        rooms = self._merge_live_rooms(self.data.rooms)
+        if rooms == self.data.rooms:
+            return False
+        self.data = replace(self.data, rooms=rooms)
+        self.async_update_listeners()
+        async_dispatcher_send(self.hass, f"{DOMAIN}_{self.device_id}_rooms_updated")
+        _LOGGER.debug("legacy meta: %d live rooms for %s",
+                      len(rooms), self.device_name)
+        return True
+
+    def _merge_live_rooms(self, current: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``current`` with the live names and per-room settings in it."""
         names = {
             **(self._map_data.room_names if self._map_data else {}),
             **self._legacy_room_names,
         }
         custom = self._legacy_room_custom
         if not names and not custom:
-            return False
-        rooms = [dict(room) for room in self.data.rooms]
+            return current
+        rooms = [dict(room) for room in current]
         known = {room.get("id") for room in rooms}
         rooms.extend(
             {"id": rid} for rid in sorted(set(names) | set(custom)) if rid not in known
@@ -1964,14 +2242,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     room[key] = entry[key]
                 else:
                     room.setdefault(key, default)
-        if rooms == self.data.rooms:
-            return False
-        self.data = replace(self.data, rooms=rooms)
-        self.async_update_listeners()
-        async_dispatcher_send(self.hass, f"{DOMAIN}_{self.device_id}_rooms_updated")
-        _LOGGER.debug("legacy meta: %d live rooms for %s",
-                      len(rooms), self.device_name)
-        return True
+        return rooms
 
     def _live_rooms_are_newer_than_blob(self) -> bool:
         """Whether the stream's room tables postdate the blob we last fetched."""
@@ -2003,10 +2274,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             shapes = decode_virtual_walls(body)
         else:
             shapes = decode_forbidden_zones(body)
+        self._live_layers.data(
+            channel, bool(shapes) and len(shapes) == record_count(body)
+        )
         if not shapes:
             return
         points_cm = self._blob_units_to_shapes_cm(shapes)
-        self.remember_live_restricted_geometry(channel, points_cm)
+        self.remember_live_restricted_geometry(channel, shapes)
         if not self._install_restricted_geometry(self._map_data, channel, points_cm):
             return
         _LOGGER.debug(
@@ -2018,10 +2292,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
 
     @callback
     def remember_live_restricted_geometry(
-        self, channel: int, points_cm: list[Any]
+        self, channel: int, shapes: list[Any]
     ) -> None:
-        """Record what this category holds NOW, and when we learned it."""
-        self._legacy_live_geometry[channel] = (points_cm, time.time())
+        """Record what this category holds NOW, in blob units, and when we learned it."""
+        self._legacy_live_geometry[channel] = (shapes, time.time())
 
     @staticmethod
     def _install_restricted_geometry(
@@ -2048,9 +2322,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
     def _carry_live_geometry_onto(self, md: MapData) -> None:
         """Re-apply live restricted geometry the freshly fetched blob predates."""
         written_at = _version_token_mtime(self._map_version)
-        for channel, (points_cm, learned_at) in self._legacy_live_geometry.items():
+        for channel, (shapes, learned_at) in self._legacy_live_geometry.items():
             if written_at is not None and learned_at <= written_at:
                 continue
+            points_cm = self._blob_units_to_shapes_cm(shapes, md)
             if self._install_restricted_geometry(md, channel, points_cm):
                 _LOGGER.debug(
                     "%s: kept live %s over the older blob copy",
@@ -2603,6 +2878,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         """Whether per-room suction / wash / repeat config is available."""
         if self.api_type != "legacy" or not self.data.rooms:
             return False
+        if not self._layers_known(ROOM_LAYERS):
+            return False
         return (
             not self.tuya_schema
             or LEGACY_DPS_MAP["MAP_OPERATIONS"] in self.tuya_schema
@@ -2639,6 +2916,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         rooms = self.data.rooms
         if not rooms or not targets:
             return False
+        if self._layers_known(ROOM_LAYERS):
+            await self._async_confirm_layers(ROOM_LAYERS)
+            rooms = self.data.rooms
         map_id = self.resolve_map_id()
 
         room_config: list[dict[str, Any]] = []
@@ -2714,6 +2994,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return False
 
         await self.async_send_command(command)
+        if not self._map_has_layers:
+            self._spawn(self._async_read_own_answer(), "own_answer")
+            # Nothing but this table brings the settings back after a download.
+            for room in new_rooms:
+                self._legacy_room_custom[room["id"]] = {
+                    key: room[key]
+                    for key in ("id", "fan_speed", "water_level", "clean_times", "clean_order")
+                    if key in room
+                }
+            self._legacy_rooms_ts = time.time()
+            self._schedule_map_state_save()
         self.data = replace(self.data, rooms=new_rooms)
         self.async_update_listeners()
         _LOGGER.info(
@@ -2869,6 +3160,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 if len(self._robot_trail) > 1:
                     self._previous_trail = list(self._robot_trail)
                 self._clear_trail()
+                self._clean_started_ts = time.time()
                 self._robot_pixel = None
                 self._trail_reject_streak = 0
                 self._notify_map_trail_reset()
@@ -2928,6 +3220,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return
         try:
             prev_activity = self.data.activity
+            setting_changed = self._legacy_setting_changed(dps)
             new_state, changes = self._parse_dps(dps)
             _rerender_after_update = self._apply_parsed_state(
                 prev_activity, new_state, changes
@@ -2949,10 +3242,11 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 self.p2p.poke()
 
             # raw_dps rides every message; alone it changes no entity.
-            if changes.keys() - {"raw_dps"}:
+            if changes.keys() - {"raw_dps"} or setting_changed:
                 self.async_set_updated_data(state_to_publish)
             else:
                 self.data = state_to_publish
+            self._follow_map_operation(dps)
             self._maybe_refresh_legacy_map(state_to_publish)
             self._maybe_refresh_legacy_schedules()
 
@@ -3257,7 +3551,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
     @property
     def nogo_zones_supported(self) -> bool:
         """Whether ``async_set_nogo_zones`` can write to this device."""
-        return self.api_type == "legacy" and self._map_edits_safe
+        return self.api_type == "legacy" and self._layers_known(ZONE_LAYERS)
 
     async def async_set_nogo_zones(
         self,
@@ -3284,10 +3578,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         geometry, in world cm; a move is ``{"index", "dx" cm, "dy" cm, "rotate"
         radians}``. ``expect_revision`` refuses the write if geometry moved on.
         """
-        if not self.nogo_zones_supported:
+        if self.api_type != "legacy":
             raise HomeAssistantError(
                 f"Editing no-go zones is not supported on {self.device_name}"
             )
+        if not self.nogo_zones_supported:
+            raise HomeAssistantError(
+                f"{self.device_name} has not reported its stored zones yet, and saving"
+                " would erase them. They arrive at the start of a clean"
+            )
+        await self._async_confirm_layers(ZONE_LAYERS)
         if self._map_data is None:
             raise HomeAssistantError(
                 f"Cannot set no-go zones on {self.device_name}: no map decoded yet"
@@ -3350,13 +3650,21 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 "set_nogo_zones: every shape was invalid — nothing was sent"
             )
 
-        command = self.build_device_command(
-            "set_nogo_zones",
-            forbidden_zones=self._zone_quads_to_blob_units(
+        # In blob units before the send: the map can turn or grow during it.
+        sent = {
+            MMI_FORBIDDEN_ZONES: self._zone_quads_to_blob_units(
                 [*existing_forbidden, *new_forbidden]
             ),
-            ban_mop_zones=self._zone_quads_to_blob_units([*existing_mop, *new_mop]),
-            virtual_walls=self._zone_quads_to_blob_units([*existing_walls, *new_walls]),
+            MMI_BAN_MOP_ZONES: self._zone_quads_to_blob_units([*existing_mop, *new_mop]),
+            MMI_VIRTUAL_WALL: self._zone_quads_to_blob_units(
+                [*existing_walls, *new_walls]
+            ),
+        }
+        command = self.build_device_command(
+            "set_nogo_zones",
+            forbidden_zones=sent[MMI_FORBIDDEN_ZONES],
+            ban_mop_zones=sent[MMI_BAN_MOP_ZONES],
+            virtual_walls=sent[MMI_VIRTUAL_WALL],
         )
         if not command:
             raise HomeAssistantError(
@@ -3364,24 +3672,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 "the device does not expose map operations"
             )
         await self.async_send_command(command)
-        # The device announces a cleared category by silence.
-        md.forbidden_zones = [list(zone) for zone in existing_forbidden + new_forbidden]
-        md.ban_mop_zones = [list(zone) for zone in existing_mop + new_mop]
-        md.virtual_walls = [
-            ((wall[0][0], wall[0][1]), (wall[1][0], wall[1][1]))
-            for wall in existing_walls + new_walls
-            if len(wall) == 2
-        ]
-        # Stamp all three, or an older blob resurrects the deletions.
-        self.remember_live_restricted_geometry(
-            MMI_FORBIDDEN_ZONES, list(md.forbidden_zones)
-        )
-        self.remember_live_restricted_geometry(
-            MMI_BAN_MOP_ZONES, list(md.ban_mop_zones)
-        )
-        self.remember_live_restricted_geometry(
-            MMI_VIRTUAL_WALL, [list(w) for w in md.virtual_walls]
-        )
+        if not self._map_has_layers:
+            self._spawn(self._async_read_own_answer(), "own_answer")
+        # The device announces a cleared category by silence. Stamp all three, or
+        # an older blob resurrects the deletions.
+        for channel, shapes in sent.items():
+            self.remember_live_restricted_geometry(channel, shapes)
+            self._install_restricted_geometry(
+                self._map_data, channel, self._blob_units_to_shapes_cm(shapes)
+            )
+        self._schedule_map_state_save()
         self._notify_map_geometry()
         self._rerender_map()
         _LOGGER.debug(
@@ -3605,6 +3905,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             md.origin_y,
             md.resolution,
             md.room_id_offset,
+            md.rotation,
             zlib.crc32(md.raw_pixels),
             zlib.crc32(md.room_pixels) if md.room_pixels else 0,
             md.room_outline_width,
@@ -3672,9 +3973,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             live = (
                 param["width"], param["height"], param["origin_x"], param["origin_y"]
             )
-            held = (
-                map_data.width, map_data.height, map_data.origin_x, map_data.origin_y
-            )
+            held = (*device_size(map_data), map_data.origin_x, map_data.origin_y)
             self._map_frame_divergence = None if live == held else live
         self._notify_map_geometry()
 
@@ -3694,7 +3993,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return False
         # Whole cells: the grids share the 5 cm lattice.
         d_col = round((new.origin_x - old.origin_x) / _TUYA_UNITS_PER_CELL)
-        d_row = (new.height - old.height) - round(
+        d_row = (device_size(new)[1] - device_size(old)[1]) - round(
             (new.origin_y - old.origin_y) / _TUYA_UNITS_PER_CELL
         )
 
@@ -3704,7 +4003,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             moved: list[tuple[float, float]] = []
             moved_types: list[int] = []
             for index, (col, row) in enumerate(points):
-                col, row = col + d_col, row + d_row
+                col, row = to_device(old, (col, row))
+                col, row = from_device(new, (col + d_col, row + d_row))
                 if 0 <= col < new.width and 0 <= row < new.height:
                     moved.append((col, row))
                     if types is not None:
@@ -3741,9 +4041,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
     @staticmethod
     def _legacy_frame_moved(old: MapData, new: MapData) -> bool:
         """Do these two legacy grids index the same cell to a different place?"""
-        return (old.origin_x, old.origin_y, old.height) != (
-            new.origin_x, new.origin_y, new.height
-        )
+        if old.rotation != new.rotation:
+            return True
+        # A turned grid counts cells from a side the width moves.
+        old_size, new_size = device_size(old), device_size(new)
+        return (old.origin_x, old.origin_y, old_size[1]) != (
+            new.origin_x, new.origin_y, new_size[1]
+        ) or (new.rotation != 0 and old_size != new_size)
 
     @callback
     def _schedule_map_flush(self) -> None:
@@ -4038,6 +4342,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self._map_keepalive_cancel:
             self._map_keepalive_cancel()
             self._map_keepalive_cancel = None
+        if self._cloud_only_cancel:
+            self._cloud_only_cancel()
+            self._cloud_only_cancel = None
         self._cancel_legacy_map_freshness_checks()
         # The in-flight executor job cannot be reclaimed, only disowned.
         self._render_pending = False
@@ -4140,6 +4447,29 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if not command_dict:
             _LOGGER.debug("Ignoring empty command for %s", self.device_name)
             return
+        map_operation = command_dict.get(LEGACY_DPS_MAP["MAP_OPERATIONS"])
+        if self.api_type != "legacy" or map_operation is None:
+            await self._async_deliver_command(command_dict, wait=wait)
+            return
+        # Noted before the send: a push transport can answer during it.
+        noted = (
+            (_decode_raw_json(map_operation) or {}).get("method"),
+            time.monotonic() + _OWN_MAP_OPERATION_WINDOW,
+        )
+        self._own_map_operations.append(noted)
+        self._own_map_operation_sent = time.monotonic()
+        self._own_map_operation_answered = False
+        try:
+            await self._async_deliver_command(command_dict, wait=wait)
+        except BaseException:
+            if noted in self._own_map_operations:
+                self._own_map_operations.remove(noted)
+            raise
+
+    async def _async_deliver_command(
+        self, command_dict: dict[str, Any], *, wait: bool
+    ) -> None:
+        """Send a non-empty command over the transport it needs."""
         # Legacy map ops (DPS 124) MUST go over the Tuya cloud; the LAN socket
         # accepts and silently ignores them, so there is no local fallback.
         if (
@@ -4203,6 +4533,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     if rerender:
                         self._rerender_map()
                     # Cloud-polled devices never traverse the MQTT path.
+                    self._follow_map_operation(dps)
                     self._maybe_refresh_legacy_map(new_state)
                     self._maybe_refresh_legacy_schedules()
                     return new_state
@@ -4278,6 +4609,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         try:
             await self._async_load_storage()
         finally:
+            self._live_layers.start(
+                self.data.raw_dps.get(LEGACY_DPS_MAP["MAP_OPERATIONS"])
+            )
             self._storage_loaded = True
 
     async def _async_load_storage(self) -> None:
@@ -4339,6 +4673,12 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     int(rid): [(int(x), int(y)) for x, y in pts]
                     for rid, pts in polys.items()
                 }
+            if live := data.get("legacy_live"):
+                self._restore_live_map_data(live)
+            elif self.api_type == "legacy" and not data.get("map_version"):
+                # Stored by a version that did not note it; only a bare file has
+                # no version.
+                self._map_has_layers = False
             if (p2p := data.get("p2p")) and self.p2p is None and self.connection_type == "local":
                 self._restore_p2p = p2p
             if md_raw := data.get("map_data"):
@@ -4364,6 +4704,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                         virtual_walls=[(tuple(w[0]), tuple(w[1])) for w in md_raw.get("virtual_walls", [])],
                         forbidden_zones=[[tuple(p) for p in zone] for zone in md_raw.get("forbidden_zones", [])],
                         ban_mop_zones=[[tuple(p) for p in zone] for zone in md_raw.get("ban_mop_zones", [])],
+                        rotation=md_raw.get("rotation", 0),
                     )
                     self._set_map_data(restored)
                     # The blob has no outlines; a parked robot sends no 0x65.
@@ -4382,6 +4723,44 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     _LOGGER.debug("Loaded map data from storage for %s", self.device_name)
                 except Exception as exc:
                     _LOGGER.warning("Failed to restore map data for %s: %s", self.device_name, exc)
+
+    def _live_map_data_doc(self) -> dict[str, Any]:
+        """The live map data to keep: a docked robot does not send it again."""
+        return {
+            "layers": self._live_layers.dump(),
+            "has_layers": self._map_has_layers,
+            "map_id": self._blob_map_id,
+            "rotation": self._legacy_rotation,
+            "rooms_ts": self._legacy_rooms_ts,
+            "room_names": {str(k): v for k, v in self._legacy_room_names.items()},
+            "room_custom": {str(k): dict(v) for k, v in self._legacy_room_custom.items()},
+            "custom_enabled": self.legacy_custom_clean_enabled,
+            "geometry": {
+                str(channel): [[[list(p) for p in shape] for shape in shapes], learned_at]
+                for channel, (shapes, learned_at) in self._legacy_live_geometry.items()
+            },
+        }
+
+    def _restore_live_map_data(self, live: dict[str, Any]) -> None:
+        """Take back what ``_live_map_data_doc`` stored."""
+        self._live_layers.restore(live.get("layers") or {})
+        self._map_has_layers = bool(live.get("has_layers", True))
+        self._blob_map_id = live.get("map_id")
+        self._legacy_rotation = live.get("rotation") or 0
+        self._legacy_rooms_ts = live.get("rooms_ts") or 0.0
+        self._legacy_room_names = {
+            int(k): v for k, v in (live.get("room_names") or {}).items()
+        }
+        self._legacy_room_custom = {
+            int(k): dict(v) for k, v in (live.get("room_custom") or {}).items()
+        }
+        self.legacy_custom_clean_enabled = live.get("custom_enabled")
+        self._legacy_live_geometry = {
+            int(channel): (
+                [[(int(x), int(y)) for x, y in shape] for shape in shapes], learned_at
+            )
+            for channel, (shapes, learned_at) in (live.get("geometry") or {}).items()
+        }
 
     @callback
     def _schedule_map_state_save(self) -> None:
@@ -4474,7 +4853,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 "virtual_walls": [[list(p) for p in wall] for wall in md.virtual_walls],
                 "forbidden_zones": [[list(p) for p in zone] for zone in md.forbidden_zones],
                 "ban_mop_zones": [[list(p) for p in zone] for zone in md.ban_mop_zones],
+                "rotation": md.rotation,
             }
+        if self.api_type == "legacy":
+            data["legacy_live"] = self._live_map_data_doc()
         return data
 
     async def async_save_segments(self, segments_payload: list[dict[str, Any]]) -> None:

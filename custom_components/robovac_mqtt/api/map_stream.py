@@ -182,6 +182,8 @@ class MapData:
     # Room outline polygons ``{real_room_id: [(col, row), ...]}`` in the stored grid
     # frame of ``raw_pixels``. Legacy only, from the live 0x65 ``ROOM`` channel.
     room_polygons: dict[int, list[tuple[float, float]]] = field(default_factory=dict)
+    # Degrees clockwise this grid is turned from the device's own (legacy only).
+    rotation: int = 0
 
     def room_id_at_normalized(self, nx: float, ny: float) -> int | None:
         """Return the room id at a normalized point on the rendered map, or None.

@@ -469,10 +469,7 @@ class TuyaMapStorage:
                         )
                         return None
                 blob = bytes(body)
-                if unlisted:
-                    _LOGGER.warning(
-                        "map test: map file %d bytes, header %s", len(blob), _header_hex(blob)
-                    )
+                _LOGGER.debug("Map file: %d bytes, header %s", len(blob), _header_hex(blob))
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("map test: map download failed: %s", _error_name(err))
             _LOGGER.debug("Map download for %s failed: %s", device_id, err)

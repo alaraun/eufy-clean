@@ -736,6 +736,11 @@ LEGACY_STAT_DPS_BY_CODE = {
     "consumables": LEGACY_DPS_MAP["CONSUMABLES"],
 }
 
+# Schema codes of the settings and states shown as they are (``legacy_settings.py``).
+LEGACY_SETTING_CODES = frozenset(
+    {"BoostIQ", "Loudness", "MopWater", "CleanType", "waterTankStatus", "mopStatus", "rssi"}
+)
+
 # Active-map id: base64 JSON carrying "cid"/"defaultID". Its schema code is the
 # generic "waitRawDP", so it is matched by number and guarded by content.
 LEGACY_MAP_ID_DPS = "125"

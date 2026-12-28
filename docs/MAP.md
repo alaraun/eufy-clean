@@ -92,6 +92,11 @@ No datapoint carries the map. The map lives as an object in Tuya cloud storage, 
 2. `smartlife.m.dev.storage.config.get` — obtain short-lived S3 credentials;
 3. a SigV4 presigned `GET` for the object itself.
 
+Some robots (the X8 and X8 Hybrid) list no map file. For them the object is the fixed
+path `<common>/layout/lay.bin`, where `<common>` comes with the storage credentials.
+Such a file has no version to compare, so it is downloaded again at start and after
+each clean. It never replaces a listed map that is already held.
+
 Both API calls are undocumented and their field names are unstable, so lookups accept
 every known alias and the whole path degrades cleanly to "no map" rather than raising.
 
@@ -105,6 +110,12 @@ every known alias and the whole path degrades cleanly to "no map" rather than ra
   and any value `>= 0` a room cell whose id is `cell // 4`;
 - a trailer of tagged sections carrying the room table, virtual walls, forbidden zones
   and no-mop zones.
+
+The X8's file has no magic: its header starts at byte 0 and also holds the dock,
+counted from the map origin, and its rows are stored in the opposite order. It has no
+trailer, so names, zones, walls, room settings and the rotation come only from the live
+stream (below). They are kept in `.storage`, because a parked robot does not send them
+again, and dropped when a file with another map id arrives.
 
 Decompression is bounded (maximum dimensions and a decompression-ratio budget), because
 the blob is attacker-influenceable input.
@@ -140,6 +151,7 @@ session derived from the Thing SDK login. Frames are plaintext and start `55 aa`
 | `0x6e` | no-mop zones |
 | `0x70` / `0x71` | per-room custom settings, and the master switch that enables them |
 | `0x72` / `0x73` | selective-room selection and cleaning order |
+| `0x74` | the angle the eufy app turns the map by, in milliradians |
 | `0x75` | the dock pose |
 
 **Pose (`0x6c`)** is a bare length-prefixed `Pose`: `x`/`y` in 0.5 cm, `theta` in
@@ -165,11 +177,22 @@ marks the dock contacts.
 
 - The device publishes **only while the robot is moving**. A parked robot is silent, and
   silence is not an error.
-- **A cleared category is announced by silence**, not by an empty frame: if no-go zones
-  are deleted, the channel simply stops carrying them.
+- When it starts to move, it sends an empty **marker** frame on every channel, then the
+  channels that hold data, and ends with the dock pose.
+- **A cleared category is announced by silence**: its channel sends the marker and no
+  data. For a map file without a trailer the coordinator therefore takes a channel that
+  is still without data at the dock pose as empty. For other files the trailer decides.
 - The publish window **decays** mid-clean and is renewed by a periodic keepalive write
   (DPS 121) over the cloud; the coordinator sends it on a timer and gives up after a few
   consecutive failures rather than re-logging in forever.
+
+### Rotation
+
+The robot stores the angle set with "Rotate map" in the eufy app apart from the grid.
+`api/map_rotation.py` turns the grid itself clockwise by the nearest quarter turn, with
+the rooms, zones, dock and trail, so the camera image, the card and room lookup need no
+rotation of their own. `MapData.rotation` records it. Device coordinates pass through
+`from_device()` and `to_device()`.
 
 ### Frame changes
 
@@ -218,6 +241,14 @@ Per-room settings behave the same way: `customRooms` is replace-all, and one una
 value voids the entire write. Room *renames* are the exception — they address a single
 room.
 
+Because of that, both writes are refused while the stored set is not known. A map file
+with a trailer carries it. Without one, `api/live_layers.py` follows the live stream:
+the zones count as known after a complete burst at the start of a clean, and no longer
+once DPS 124 reports a map edit made elsewhere, such as in the eufy app. That datapoint
+shows only the newest operation, so any change of it while Home Assistant was off counts
+as an edit too. It is read from the cloud right before each of these writes, and every
+30 s on the local transport, whose socket does not carry it.
+
 The `set_nogo_zones` command (`vacuum.send_command`) therefore addresses existing
 shapes **by index** into the current geometry revision, refuses to move and remove the
 same index in one call, and, when the caller passes `expect_revision`, refuses the
@@ -264,7 +295,8 @@ This is the default; `client_render: false` in the card config pins the PNG.
 |---------|--------|
 | Blob download | `api/tuya_storage.py` |
 | Blob decode | `api/tuya_map.py` |
-| Live channels | `api/tuya_mqtt.py` |
+| Live channels | `api/tuya_mqtt.py`, `api/live_layers.py` |
+| Rotation | `api/map_rotation.py` |
 | Frame decode, `MapData`, PNG | `api/map_stream.py` |
 | Websocket payload | `api/map_geometry.py` |
 | Websocket commands | `websocket_api.py` |

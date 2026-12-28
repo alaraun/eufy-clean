@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.robovac_mqtt.api.live_layers import TRACKED_LAYERS
 from custom_components.robovac_mqtt.coordinator import EufyCleanCoordinator
 
 from .test_tuya_map import old_header_blob
@@ -54,6 +55,8 @@ def make_robot_fixture():
         )
         robot._rerender_map = MagicMock()  # type: ignore[method-assign]
         robot.async_send_command = AsyncMock()  # type: ignore[method-assign]
+        # A record without a map operation: nothing was changed elsewhere.
+        robot.eufy_login.getCloudDevice = AsyncMock(return_value={"104": 90})
         return robot
 
     base = "custom_components.robovac_mqtt.coordinator."
@@ -70,19 +73,29 @@ async def test_a_loaded_map_takes_no_zone_or_room_edit(make_robot):
     assert await robot.async_ensure_legacy_map()
     assert [room["id"] for room in robot.data.rooms] == [0, 1]
     assert robot.nogo_zones_supported is False
-    with pytest.raises(HomeAssistantError):
+    with pytest.raises(HomeAssistantError, match="has not reported its stored zones"):
         await robot.async_set_nogo_zones(add_forbidden=[(0.1, 0.1, 0.3, 0.3)])
+    assert robot.legacy_room_config_supported is False
     assert await robot.async_set_room_configs({0: {"fan_speed": "Max"}}) is False
     robot.async_send_command.assert_not_called()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command", EDITS)
-def test_edits_are_built_for_other_models_only(make_robot, command):
-    assert make_robot("T2266").build_device_command(command, **EDITS[command])
-    for model in ("T2261", "T2262", ""):
-        robot = make_robot(model)
-        assert robot.nogo_zones_supported is False
-        assert not robot.build_device_command(command, **EDITS[command])
+async def test_only_commands_that_replace_unread_layers_are_held(make_robot, command):
+    robot = make_robot("T2261")
+    assert await robot.async_ensure_legacy_map()
+    held = command in ("set_nogo_zones", "set_room_custom")
+    assert bool(robot.build_device_command(command, **EDITS[command])) is not held
+    robot._live_layers.known |= TRACKED_LAYERS
+    assert robot.build_device_command(command, **EDITS[command])
+
+
+def test_a_map_file_with_layers_takes_every_edit(make_robot):
+    robot = make_robot("T2266")
+    assert robot.nogo_zones_supported
+    for command, fields in EDITS.items():
+        assert robot.build_device_command(command, **fields)
 
 
 @pytest.mark.asyncio

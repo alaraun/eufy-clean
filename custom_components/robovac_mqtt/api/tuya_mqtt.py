@@ -194,6 +194,21 @@ def _records(body: bytes) -> list[bytes]:
     return out
 
 
+def record_count(body: bytes) -> int | None:
+    """How many records a metadata body holds, or None when it is cut off."""
+    records, i = 0, 0
+    while i < len(body):
+        try:
+            length, i = _read_varint(body, i)
+        except ValueError:
+            return None
+        i += length
+        records += 1
+        if not length or i > len(body):
+            return None
+    return records
+
+
 def decode_room_names(body: bytes) -> dict[int, str]:
     """Decode 0x6A ``ROOM_NAME`` into ``{room_id: name}``.
 
@@ -503,7 +518,10 @@ class TuyaMobileMQTT:
         if rc != 0:
             self.subscribed = False
         if self._on_connect_result is not None:
-            self._on_connect_result(rc)
+            try:
+                self._on_connect_result(rc)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("on_connect_result callback raised", exc_info=True)
         if rc == 0:
             client.subscribe(self._params.sub_topic, qos=1)
             _LOGGER.debug("Tuya mobile-MQTT connected; subscribed %s", self._params.sub_topic)
@@ -557,7 +575,8 @@ class TuyaMobileMQTT:
         # Map metadata: a short burst after subscribe and on every map change.
         if self._on_meta is not None:
             meta = mmi_frame_body(msg.payload)
-            if meta is not None and meta[2]:
+            # Empty bodies count too: they mark a channel that may hold nothing.
+            if meta is not None:
                 try:
                     self._on_meta(meta[0], meta[2])
                 except Exception:  # noqa: BLE001

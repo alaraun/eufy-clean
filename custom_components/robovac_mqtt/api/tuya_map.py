@@ -47,6 +47,9 @@ TAG_ROOM_CUSTOM = 9
 TAG_DOCK_POSE = 11
 TAG_MAP_INFO = 12
 
+# Dock coordinate of the older header when the robot knows no dock.
+_NO_DOCK = -10
+
 # Count is a record count, not a byte length; value = int16 fields per record.
 _PACKED_SECTIONS = {
     TAG_FORBIDDEN_ZONE: 8,  # x0,y0 .. x3,y3 — a quadrilateral
@@ -110,6 +113,8 @@ class TuyaMap:
     created_at: int = 0
     updated_at: int = 0
     grid: bytes = field(default=b"", repr=False)
+    # False: the file holds the grid only, without names, zones or room settings.
+    has_layers: bool = True
 
     @property
     def room_names(self) -> dict[int, str]:
@@ -354,8 +359,8 @@ def parse_map_blob(data: bytes) -> TuyaMap:
 
     grid = raw[:cells]
     if legacy_header:
-        _LOGGER.warning(
-            "map test: old header, %dx%d origin %d,%d dock %s, cells %s, trailer %d bytes",
+        _LOGGER.debug(
+            "Old map header, %dx%d origin %d,%d dock %s, cells %s, trailer %d bytes",
             width, height, origin_x, origin_y, struct.unpack(">hh", body[12:16]),
             Counter(grid).most_common(12), len(raw) - cells,
         )
@@ -392,6 +397,11 @@ def parse_map_blob(data: bytes) -> TuyaMap:
     dock_pose = None
     if TAG_DOCK_POSE in sections:
         dock_pose = _parse_pose(sections[TAG_DOCK_POSE][1])
+    elif legacy_header:
+        # Counted from the origin here, from the grid corner in the section.
+        dock_x, dock_y = struct.unpack(">hh", body[12:16])
+        if _NO_DOCK not in (dock_x, dock_y):
+            dock_pose = (dock_x + origin_x, dock_y + origin_y, 0)
 
     created_at = updated_at = 0
     if TAG_MAP_INFO in sections:
@@ -418,6 +428,7 @@ def parse_map_blob(data: bytes) -> TuyaMap:
         dock_pose=dock_pose,
         created_at=created_at,
         updated_at=updated_at,
+        has_layers=bool(sections),
         grid=grid,
     )
     _LOGGER.debug(

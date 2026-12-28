@@ -170,6 +170,14 @@ def test_reads_the_old_header_without_magic():
     assert [(room.id, room.name, room.cell_count) for room in parsed.rooms] == [(0, "", 2), (1, "", 3)]
 
 
+def test_the_old_header_holds_the_dock_from_the_origin():
+    blob = old_header_blob([b"\x00\x00"], origin=(-120, 300))
+    assert parse_map_blob(blob).dock_pose == (-118, 301, 0)
+    assert parse_map_blob(blob).has_layers is False
+    without = blob[:12] + struct.pack(">hh", -10, -10) + blob[16:]
+    assert parse_map_blob(without).dock_pose is None
+
+
 def test_the_origin_can_be_negative():
     parsed = parse_map_blob(old_header_blob([b"\x00\x00"], origin=(-120, -300)))
     assert (parsed.origin_x, parsed.origin_y) == (-120, -300)

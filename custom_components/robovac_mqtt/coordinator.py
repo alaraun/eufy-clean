@@ -538,6 +538,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._map_storage: TuyaMapStorage | None = None
         # The robot loaded another map, whose file has not been read yet.
         self._map_switched = False
+        # A clean has ended since then.
+        self._clean_ended_since_switch = False
         # async_load_storage runs AFTER the first DPS parse.
         self._storage_loaded = False
         self._robot_pixel: tuple[float, float] | None = None
@@ -1745,12 +1747,18 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self.api_type != "legacy":
             return
         self._cancel_legacy_map_freshness_checks()
+        self._clean_ended_since_switch = True
         # A fresh clean must not inherit a parked failure count.
         self._map_freshness_failures = 0
         for delay in _LEGACY_MAP_POST_CLEAN_CHECKS:
             self._map_freshness_cancels.append(
                 async_call_later(self.hass, delay, self._async_legacy_map_freshness)
             )
+
+    async def _async_refresh_map_after_clean(self) -> None:
+        """Read the map again; a robot stores the map it uses when a clean ends."""
+        if await self.async_refresh_legacy_map() and self._clean_ended_since_switch:
+            self._map_switched = False
 
     async def _async_legacy_map_freshness(self, _now: Any = None) -> None:
         """Re-fetch the basemap when the device has rewritten it."""
@@ -1782,13 +1790,11 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 self.device_name, self._map_frame_divergence,
                 _version_token_mtime(version),
             )
-            await self.async_refresh_legacy_map()
+            await self._async_refresh_map_after_clean()
             return
         if version is None and not self._map_has_layers:
             # The robot lists no map file, so nothing tells whether it changed.
-            if await self.async_refresh_legacy_map():
-                # The robot stores its map at the end of a clean.
-                self._map_switched = False
+            await self._async_refresh_map_after_clean()
             return
         if version is None or version == self._map_version:
             _LOGGER.debug(
@@ -1804,7 +1810,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             _version_token_mtime(version), self.data.map_id,
         )
         # Recorded only on success, so a failed tick retries.
-        await self.async_refresh_legacy_map()
+        await self._async_refresh_map_after_clean()
 
     async def _async_legacy_map_keepalive(self, _now: Any = None) -> None:
         """Renew the device's live pose/trail publish window (DPS 121)."""
@@ -2266,7 +2272,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             ]
         self._own_map_operations = waiting
         if self._live_layers.take_map_switch() and not self._map_has_layers:
-            self._map_switched = True
+            self._map_switched, self._clean_ended_since_switch = True, False
             if not self._map_refresh_in_progress:
                 self._spawn(self.async_refresh_legacy_map(), "map_refresh")
         self._schedule_map_state_save()
@@ -3403,6 +3409,16 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if "activity" not in changes:
             return False
         visible_change = new_state.activity != prev_activity
+
+        if (
+            new_state.activity == "error"
+            and prev_activity in _ACTIVE_ACTIVITIES
+            and is_x8_hybrid(self.device_model)
+        ):
+            # The clean stopped; a robot that is freed goes on with it.
+            if self._dock_arrival_time is None:
+                self._dock_arrival_time = time.monotonic()
+            self._schedule_legacy_map_freshness_checks()
 
         if new_state.activity == "cleaning" and prev_activity != "cleaning":
             # A dock visit that INTERRUPTED a clean is a pause; keep the trail.

@@ -1114,13 +1114,18 @@ async def test_no_save_while_the_file_of_the_new_map_is_missing(make_robot):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [None, "99999999999:x/1-show_map_7"])
 @pytest.mark.parametrize(("found", "switched"), [(True, False), (False, True)])
-async def test_the_file_stored_after_a_clean_is_the_loaded_map(make_robot, found, switched):
+async def test_the_file_stored_after_a_clean_is_the_loaded_map(
+    make_robot, found, switched, listed
+):
     """Loading another map and the first one again ends on the same id."""
     robot, _ = await on_map_seven(make_robot)
     robot._handle_dps(operation("loadMap", 2))
     robot._handle_dps(operation("loadMap", 3))
-    robot._map_storage.async_map_version = AsyncMock(return_value=None)
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        robot._schedule_legacy_map_freshness_checks()
+    robot._map_storage.async_map_version = AsyncMock(return_value=listed)
     robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(7) if found else None)
     await robot._async_legacy_map_freshness()
     assert robot._map_switched is switched
@@ -1331,3 +1336,93 @@ async def test_no_settings_told_in_this_clean_stay_known(make_robot):
     burst(stream, names=_NAMES, dock=_DOCK)
     await _new_map_during_a_clean(robot, (8, {}))
     assert tm.MMI_CUSTOM_ROOM in robot._live_layers.known
+
+
+# ── A fault during a clean, a map change after one ──────────────────
+
+
+async def _stuck_in_a_clean(make_robot):
+    robot, _ = await loaded(make_robot)
+    robot._notify_error = robot._clear_error_notification = MagicMock()
+    robot._handle_dps({"15": "Running", "106": 0})
+    robot._robot_trail = [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)]
+    robot._handle_dps({"15": "standby", "106": 3})
+    assert robot.data.activity == "error"
+    return robot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("between", [[], [{"106": 0}]], ids=["at once", "code cleared first"])
+async def test_a_freed_x8_goes_on_with_the_same_clean(make_robot, between):
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        robot = await _stuck_in_a_clean(make_robot)
+        for dps in (*between, {"15": "Running", "106": 0}):
+            robot._handle_dps(dps)
+    assert robot.data.activity == "cleaning"
+    assert len(robot._robot_trail) == 3
+    assert robot._previous_trail == []
+
+
+@pytest.mark.asyncio
+async def test_a_clean_that_ends_in_a_fault_has_its_map_read(make_robot):
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()) as later:
+        robot = await _stuck_in_a_clean(make_robot)
+        robot._handle_dps({"15": "Charging", "106": 0})
+    assert later.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", [False, True], ids=["before the check", "during its download"])
+async def test_the_check_of_an_earlier_clean_does_not_end_a_map_change(make_robot, during):
+    robot, _ = await on_map_seven(make_robot)
+    robot._map_storage.async_map_version = AsyncMock(return_value=None)
+    robot._map_storage.async_map_layers = AsyncMock(return_value={})
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        robot._schedule_legacy_map_freshness_checks()
+    if not during:
+        robot._handle_dps(operation("loadMap", 2))
+
+    async def old_file(*_args):
+        if during:
+            robot._handle_dps(operation("loadMap", 2))
+        return _file_of(7)
+
+    robot._map_storage.async_fetch_map = old_file
+    await robot._async_legacy_map_freshness()
+    assert robot._map_switched
+
+
+def test_a_paused_x8_that_was_locating_stays_paused():
+    state = VacuumState(device_model="T2261")
+    for dps in ({"15": "Locating"}, {"122": "Pause"}, {"104": 80}):
+        state, _ = update_state_legacy(state, dps)
+    assert state.activity == "paused"
+
+
+@pytest.mark.asyncio
+async def test_another_map_with_layers_keeps_the_live_data(make_robot):
+    robot, _ = await loaded(make_robot, "T2266")
+    robot._map_data.dock_pixel = None
+    robot._legacy_room_names, robot._legacy_rooms_ts = {0: "Attic"}, 1.0
+    file = _file_of(8)
+    file.has_layers = True
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=file)
+    assert await robot.async_refresh_legacy_map()
+    assert robot._legacy_room_names == {0: "Attic"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "before", "fault"),
+    [("T2261", "Sleeping", {"15": "standby", "106": 3}), ("T2266", "Running", {"15": "Fault"})],
+)
+async def test_only_a_fault_during_an_x8_clean_is_a_stop(make_robot, model, before, fault):
+    robot, _ = await loaded(make_robot, model)
+    robot._notify_error = MagicMock()
+    robot._handle_dps({"15": before})
+    robot._dock_arrival_time = None
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()) as later:
+        robot._handle_dps(fault)
+    assert robot.data.activity == "error"
+    assert robot._dock_arrival_time is None
+    later.assert_not_called()

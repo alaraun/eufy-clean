@@ -141,8 +141,9 @@ the blob is attacker-influenceable input.
 ### Freshness
 
 The map id is in the file's header; commands that name a map use it.
-No datapoint announces a map change: the device rewrites the stored object silently,
-including at the *start* of a clean, not only after one. The coordinator therefore:
+No datapoint announces a rewrite: the device rewrites the stored object silently,
+including at the *start* of a clean, not only after one. Loading another map is reported
+on DPS 124 (`loadMap`), but the file can follow later. The coordinator therefore:
 
 - compares the stored file's modification time and name at startup, and polls them after
   the robot stops;
@@ -268,6 +269,9 @@ once DPS 124 reports a map edit made elsewhere, such as in the eufy app. That da
 shows only the newest operation, so any change of it while Home Assistant was off counts
 as an edit too. It is read from the cloud right before each of these writes, and every
 30 s on the local transport, whose socket does not carry it.
+
+After another map was loaded, such a robot takes no write until the file of a map with
+another id has arrived, or the file was read again after the end of a later clean.
 
 The `set_nogo_zones` command (`vacuum.send_command`) therefore addresses existing
 shapes **by index** into the current geometry revision, refuses to move and remove the

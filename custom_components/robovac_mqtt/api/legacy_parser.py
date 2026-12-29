@@ -22,7 +22,7 @@ from ..const import (
     WEEKDAY_ABBREVIATIONS,
 )
 from ..models import VacuumState
-from ..profiles import legacy_consumable_fields
+from ..profiles import is_x8_hybrid, legacy_consumable_fields
 from ..utils import parse_weekdays
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,6 +127,15 @@ def update_state_legacy(
         elif pause_ctrl == "continue" and activity == "paused":
             changes["activity"] = "cleaning"
             received.add("activity")
+
+    # An X8 reports a mapping run as cleaning; only its work mode tells them apart.
+    if (
+        is_x8_hybrid(state.device_model)
+        and raw.get(LEGACY_DPS_MAP["WORK_MODE"]) == "fast_mapping"
+        and changes.get("activity", state.activity) == "cleaning"
+    ):
+        changes["task_status"] = "Mapping"
+        received.add("task_status")
 
     if received != state.received_fields:
         changes["received_fields"] = received

@@ -39,7 +39,9 @@ def make_robot_fixture():
         make_storage(
             listing={"datas": []},
             storage_config=UNLISTED_CONFIG,
-            blob=old_header_blob([b"\x00" * 40] * 20 + [b"\x04" * 40] * 20),
+            blob=old_header_blob(
+                [b"\x00" * 40] * 20 + [b"\x04" * 40] * 20, origin=(-64, -128)
+            ),
         ),
         None,
     )
@@ -55,6 +57,7 @@ def make_robot_fixture():
         )
         robot._rerender_map = MagicMock()  # type: ignore[method-assign]
         robot.async_send_command = AsyncMock()  # type: ignore[method-assign]
+        robot._timing_version = 1  # an X8 that offers per-room settings
         # A record without a map operation: nothing was changed elsewhere.
         robot.eufy_login.getCloudDevice = AsyncMock(return_value={"104": 90})
         return robot

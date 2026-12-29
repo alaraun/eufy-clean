@@ -1,5 +1,6 @@
 """Unit tests for api/tuya_storage.py: the Tuya cloud-storage map fetch."""
 
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 
@@ -8,6 +9,7 @@ import pytest
 from yarl import URL
 
 from custom_components.robovac_mqtt.api import tuya_storage
+from custom_components.robovac_mqtt.api.tuya_map import parse_map_blob
 from custom_components.robovac_mqtt.api.tuya_storage import (
     _MAX_MAP_BLOB_BYTES,
     StorageConfig,
@@ -556,6 +558,7 @@ async def test_fetch_downloads_the_unlisted_current_map(listing, caplog):
     )
     parsed = await storage.async_fetch_map("secret-device")
     assert parsed is not None and [room.id for room in parsed.rooms] == [0, 1]
+    assert await storage.async_map_layers("secret-device") == {}
     url = urlparse(storage._websession.get.call_args.args[0])
     assert url.path == f"/{PREFIX}/layout/lay.bin"
     details = [
@@ -563,24 +566,57 @@ async def test_fetch_downloads_the_unlisted_current_map(listing, caplog):
         for call in storage._client.request.call_args_list
         if call.args[0] == "tuya.m.device.media.detail"
     ]
-    assert [(d["mapId"], d["subRecordId"]) for d in details] == [("2", "9"), ("106", "9")]
+    assert [(d["mapId"], d["subRecordId"]) for d in details] == [
+        (layer, "9") for layer in ("104", "105", "106", "108", "110", "112", "113")
+    ]
 
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("map test:")]
     assert any("map loaded" in line for line in lines)
     assert "secret" not in "\n".join(lines) and PREFIX not in "\n".join(lines)
 
-    await storage.async_fetch_map("secret-device")
+    # Later reads ask again and log nothing about it.
+    caplog.clear()
+    await storage.async_map_layers("secret-device")
     calls = [c.args[0] for c in storage._client.request.call_args_list]
-    assert calls.count("tuya.m.device.media.latest") == 1
+    assert calls.count("tuya.m.device.media.latest") == 2
+    assert not any("media." in line for line in map_test_lines(caplog))
 
 
 @pytest.mark.asyncio
-async def test_refused_media_calls_do_not_stop_the_fetch():
+async def test_refused_media_calls_give_no_layers():
     storage = with_media(
         make_storage(listing={"datas": []}, storage_config=UNLISTED_CONFIG, blob=sample_blob()),
         RuntimeError("refused"),
     )
-    assert await storage.async_fetch_map("dev1") is not None
+    assert await storage.async_map_layers("dev1") == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("top_down", [False, True])
+async def test_the_row_order_reaches_the_parser(top_down):
+    storage = make_storage(
+        listing={"datas": []}, storage_config=UNLISTED_CONFIG,
+        blob=old_header_blob([b"\x00\x00", b"\x04\x04"]),
+    )
+    storage._parse = partial(parse_map_blob, y_up=not top_down, top_down=top_down)
+    parsed = await storage.async_fetch_map("dev1")
+    assert parsed.grid == (b"\x00\x00\x04\x04" if top_down else b"\x04\x04\x00\x00")
+
+
+@pytest.mark.asyncio
+async def test_cloud_layers_are_joined_by_channel():
+    storage = make_storage(listing={"datas": []}, storage_config=UNLISTED_CONFIG, blob=b"")
+
+    async def request(action, data=None, version="1.0"):
+        if action.endswith(".latest"):
+            return {"subRecordId": 4}
+        rows = {"106": ["0102", "03"], "104": [], "105": ["zz"], "113": None}
+        return {"dataList": rows.get(data["mapId"], ["0a"] if data["mapId"] == "112" else [])}
+
+    storage._client.request = AsyncMock(side_effect=request)
+    assert await storage.async_map_layers("dev1") == {
+        104: b"", 106: b"\x01\x02\x03", 108: b"", 110: b"", 112: b"\x0a"
+    }
 
 
 @pytest.mark.asyncio
@@ -638,6 +674,7 @@ async def test_a_failure_is_named_without_its_message(where, caplog):
     if where == "download":
         storage._websession.get = MagicMock(side_effect=error)
     await storage.async_fetch_map("secret-device")
+    await storage.async_map_layers("secret-device")
     text = "\n".join(map_test_lines(caplog))
     assert f"failed: {type(error).__name__} {'500' if where == 'download' else 'PERMISSION_DENIED'}" in text
     assert "secret" not in text and PREFIX not in text and "X-Amz" not in text
@@ -695,3 +732,13 @@ async def test_a_map_header_is_logged(caplog):
     )
     assert await storage.async_fetch_map("dev1") is not None
     assert f"header {blob[:28].hex()}" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("latest", "asked"), [({"subRecordId": 0}, "0"), ({}, "1"), (None, "1")])
+async def test_the_layers_are_asked_for_the_latest_record(latest, asked):
+    storage = make_storage(listing={"datas": []}, storage_config=UNLISTED_CONFIG, blob=b"")
+    storage._client.request = AsyncMock(side_effect=[latest] + [{"dataList": []}] * 7)
+    await storage.async_map_layers("dev1")
+    details = [call.kwargs["data"] for call in storage._client.request.call_args_list[1:]]
+    assert {detail["subRecordId"] for detail in details} == {asked}

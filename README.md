@@ -135,14 +135,18 @@ Legacy robots such as the X8, X8 Hybrid and X8 Pro also get these where the robo
 data point list has them: BoostIQ, voice volume, water level, clean type, water tank,
 mop and Wi-Fi signal.
 
-On the X8 (T2262) and X8 Hybrid (T2261) the room names, the rotation set in the eufy app
-and the stored no-go zones and walls arrive only while the robot is moving, so they show
-after the first clean. Until then no-go zones, walls and per-room settings cannot be
+On the X8 (T2262) and X8 Hybrid (T2261) the room names and the stored no-go zones and
+walls come from the Tuya cloud, where it has them, and from the robot while it is moving.
+Until the first clean no-go zones, walls and per-room settings cannot be
 saved, because a save replaces all that the robot stores. The same applies after you
 change them in the eufy app, and after a map operation while Home Assistant was off.
 Before each save the Tuya cloud is asked for changes made in the app; without an answer
 nothing is saved. With the local transport these two models still read consumables and
 app changes from the cloud every 30 s, because the robot does not send them on the LAN.
+The map can be turned against the eufy app: the app keeps its "Rotate map" setting on the
+phone. Suction, water level and repeat count per room are offered on these two models only
+if the robot reports support for them, as in the app. Without it, a room clean takes one
+`clean_times` for all its rooms.
 
 ### Accessory Reset Buttons
 Dedicated reset buttons for each consumable (filter, side brush, rolling brush, sensors, mop, cleaning tray).
@@ -313,8 +317,8 @@ Default scenes are typically 1–3; custom scenes start at 4+. Find IDs in the *
 
 Use `start_auto` with `clean_times: 2` to request two whole-house cleaning passes.
 Omit `clean_times` or set it to `1` for a single pass.
-Other values are clamped to 1 or 2, with a warning in the log.
-This option applies to novel-protocol devices; scalar and legacy (Tuya Cloud plain-value) devices ignore `clean_times`.
+Other values are clamped to 1 or 2, with a warning in the log; the X8 models take 1 to 3.
+This option applies to novel-protocol devices and to the X8 (T2262) and X8 Hybrid (T2261); scalar and other legacy (Tuya Cloud plain-value) devices ignore `clean_times`.
 
 ```yaml
 action: vacuum.send_command

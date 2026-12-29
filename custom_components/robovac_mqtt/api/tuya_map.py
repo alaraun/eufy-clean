@@ -47,6 +47,12 @@ TAG_ROOM_CUSTOM = 9
 TAG_DOCK_POSE = 11
 TAG_MAP_INFO = 12
 
+# Old header only: three records of the running job, and the map's name.
+_TAG_OLD_REGION = 1  # per record 3 bytes, a point count, then int16 x, y per point
+_TAG_OLD_CLEAN_ZONE = 4  # passes, then 4 points per record
+_TAG_OLD_GO_THERE = 5  # 1 byte, then a point per record
+_TAG_OLD_MAP_NAME = 7
+
 # Dock coordinate of the older header when the robot knows no dock.
 _NO_DOCK = -10
 
@@ -115,6 +121,8 @@ class TuyaMap:
     grid: bytes = field(default=b"", repr=False)
     # False: the file holds the grid only, without names, zones or room settings.
     has_layers: bool = True
+    # The T2261/T2262 frame: positions count up from the origin, see ``blob_to_cell``.
+    y_up: bool = False
 
     @property
     def room_names(self) -> dict[int, str]:
@@ -292,6 +300,48 @@ def _split_sections(tail: bytes) -> dict[int, tuple[int, bytes]]:
     return sections
 
 
+def _split_old_sections(tail: bytes) -> dict[int, tuple[int, bytes]]:
+    """Names, walls and zones after the grid of an old-header (X8) file.
+
+    ``tag (uint8), count (uint8), records`` from the first byte. Records of the
+    running job are skipped; reading ends at the first tag not listed here.
+    """
+    sections: dict[int, tuple[int, bytes]] = {}
+    pos = 0
+    while pos + 2 <= len(tail):
+        tag, count = tail[pos], tail[pos + 1]
+        pos += 2
+        if tag in _PACKED_SECTIONS:
+            size = count * _PACKED_SECTIONS[tag] * 2
+        elif tag == TAG_ROOM_NAME:
+            size = 0
+            for _ in range(count):
+                record_len = tail[pos + size + 1] if pos + size + 2 <= len(tail) else 0
+                if record_len < 2:
+                    return sections
+                size += record_len
+        elif tag == _TAG_OLD_MAP_NAME:
+            size = count
+        elif tag == _TAG_OLD_REGION:
+            size = 0
+            for _ in range(count):
+                if pos + size + 4 > len(tail):
+                    return sections
+                size += 4 + tail[pos + size + 3] * 4
+        elif tag == _TAG_OLD_CLEAN_ZONE:
+            size = 1 + count * 16
+        elif tag == _TAG_OLD_GO_THERE:
+            size = 1 + count * 4
+        else:
+            break
+        if pos + size > len(tail):
+            break
+        if tag in _PACKED_SECTIONS or tag == TAG_ROOM_NAME:
+            sections[tag] = (count, tail[pos : pos + size])
+        pos += size
+    return sections
+
+
 def _room_cell_counts(grid: bytes) -> dict[int, int]:
     """Return ``{room_id: cell_count}`` — the trailer names rooms, but only the
     grid says which exist on this map.
@@ -306,13 +356,16 @@ def _room_cell_counts(grid: bytes) -> dict[int, int]:
     return counts
 
 
-def parse_map_blob(data: bytes) -> TuyaMap:
+def parse_map_blob(
+    data: bytes, *, y_up: bool = False, top_down: bool = False
+) -> TuyaMap:
     """Parse a Tuya ``0pam`` map blob.
 
     Accepts the bare layout file and a clean-record file carrying the 64-byte ASCII
     record header, plus the older X8 layout: no magic, header at 0, a dock cell
-    before the lengths, rows stored bottom-up. Raises :class:`TuyaMapError` on
-    anything unparsable.
+    before the lengths. ``y_up`` (T2261/T2262) and ``top_down`` (their EV models,
+    whose rows are not stored bottom-up) apply to that layout only.
+    Raises :class:`TuyaMapError` on anything unparsable.
     """
     offset = data.find(MAGIC, 0, RECORD_HEADER_LEN + len(MAGIC))
     legacy_header = offset < 0
@@ -364,10 +417,18 @@ def parse_map_blob(data: bytes) -> TuyaMap:
             width, height, origin_x, origin_y, struct.unpack(">hh", body[12:16]),
             Counter(grid).most_common(12), len(raw) - cells,
         )
-        # Flipped to the row order the magic layout uses.
-        grid = b"".join(grid[row * width : (row + 1) * width] for row in range(height - 1, -1, -1))
-    # The old layout's trailer is not decoded.
-    sections = {} if legacy_header else _split_sections(raw[cells:])
+        if not top_down:
+            # Flipped to the row order the magic layout uses.
+            grid = b"".join(
+                grid[row * width : (row + 1) * width] for row in range(height - 1, -1, -1)
+            )
+    if not legacy_header:
+        sections = _split_sections(raw[cells:])
+    elif y_up or top_down:
+        sections = _split_old_sections(raw[cells:])
+    else:
+        # Not decoded for other models.
+        sections = {}
 
     names = {}
     if TAG_ROOM_NAME in sections:
@@ -398,10 +459,13 @@ def parse_map_blob(data: bytes) -> TuyaMap:
     if TAG_DOCK_POSE in sections:
         dock_pose = _parse_pose(sections[TAG_DOCK_POSE][1])
     elif legacy_header:
-        # Counted from the origin here, from the grid corner in the section.
+        # In the frame of the poses with ``y_up``, from the grid corner without; the
+        # models outside the family count it from the origin in the file.
         dock_x, dock_y = struct.unpack(">hh", body[12:16])
         if _NO_DOCK not in (dock_x, dock_y):
-            dock_pose = (dock_x + origin_x, dock_y + origin_y, 0)
+            if not (y_up or top_down):
+                dock_x, dock_y = dock_x + origin_x, dock_y + origin_y
+            dock_pose = (dock_x, dock_y, 0)
 
     created_at = updated_at = 0
     if TAG_MAP_INFO in sections:
@@ -428,7 +492,9 @@ def parse_map_blob(data: bytes) -> TuyaMap:
         dock_pose=dock_pose,
         created_at=created_at,
         updated_at=updated_at,
-        has_layers=bool(sections),
+        # The old trailer lists only some layers, so an absent one is not empty.
+        has_layers=bool(sections) and not legacy_header,
+        y_up=legacy_header and y_up,
         grid=grid,
     )
     _LOGGER.debug(

@@ -74,14 +74,14 @@ async def test_live_names_reach_the_rooms_and_the_log_holds_none(make_robot, cap
 
 @pytest.mark.asyncio
 async def test_a_live_map_that_matches_the_file_is_not_fetched_again(make_robot, caplog):
-    robot = make_robot("T2261")
+    robot = make_robot("T2261EV")
     stream = await stream_for(robot)
     await robot.async_ensure_legacy_map()
     robot._spawn = MagicMock()
     robot._param_refetch_ts = -1e9
-    push(stream, tm.MMI_PARAM, struct.pack("<6I", 40, 40, 64, 128, 0, 0))
+    push(stream, tm.MMI_PARAM, struct.pack("<2I4i", 40, 40, -64, -128, 0, 0))
     robot._spawn.assert_not_called()
-    push(stream, tm.MMI_PARAM, struct.pack("<6I", 40, 40, 74, 128, 0, 0))
+    push(stream, tm.MMI_PARAM, struct.pack("<2I4i", 40, 40, -54, -128, 0, 0))
     robot._spawn.assert_called_once()
     robot._spawn.call_args.args[0].close()
     assert "map test: live map differs from the file: size False, origin True" in logged(caplog)
@@ -199,7 +199,7 @@ async def test_a_save_keeps_the_zones_the_robot_already_had(make_robot):
     # The picture is turned clockwise, so its left is the device's bottom.
     zone = doc["banMopZones"][0]
     assert (min(zone["x0"], zone["x2"]), max(zone["x0"], zone["x2"])) == (100 - 64, 200 - 64)
-    assert (min(zone["y0"], zone["y2"]), max(zone["y0"], zone["y2"])) == (200 - 128, 300 - 128)
+    assert (min(zone["y0"], zone["y2"]), max(zone["y0"], zone["y2"])) == (100 - 128, 200 - 128)
 
 
 @pytest.mark.asyncio
@@ -311,8 +311,8 @@ async def test_everything_live_survives_a_restart(make_robot):
 async def test_zones_stay_in_place_when_the_map_grows(make_robot, rotation):
     robot, stream = await loaded(make_robot)
     burst(stream, zones=_record(*_ZONE), rotation=rotation, dock=_DOCK)
-    grown = old_header_blob([b"\x00" * 50] * 48, origin=(114, 178))
-    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(grown))
+    grown = old_header_blob([b"\x00" * 50] * 48, origin=(-114, -178))
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(grown, y_up=True))
     assert await robot.async_refresh_legacy_map()
     await robot.async_set_nogo_zones(add_walls=[(0.1, 0.1, 0.2, 0.2)])
     assert sent_zones(robot)["forbiddenZones"] == [as_points(_ZONE)]
@@ -359,8 +359,8 @@ async def test_a_listed_map_is_not_replaced_by_the_bare_file(make_robot):
 @pytest.mark.asyncio
 async def test_the_file_places_the_dock_and_the_robot_follows_the_turn(make_robot):
     robot, stream = await loaded(make_robot)
-    # Dock at (2, 1) from an origin of (64, 128), rows from the bottom.
-    assert robot._map_data.dock_pixel == (7, 40 - 1 - 13)
+    # Dock at (2, 1), lower left corner at (-64, -128).
+    assert robot._map_data.dock_pixel == (7, 12)
     robot._on_legacy_pose(50, 30, 0)
     col, row = robot._robot_pixel
     push(stream, tm.MMI_ROTATION, _QUARTER)
@@ -371,7 +371,7 @@ async def test_the_file_places_the_dock_and_the_robot_follows_the_turn(make_robo
 
 
 @pytest.mark.asyncio
-async def test_the_live_dock_and_the_file_dock_agree_on_a_turned_map(make_robot):
+async def test_the_live_dock_does_not_move_the_dock_of_the_file(make_robot):
     robot, stream = await loaded(make_robot)
     push(stream, tm.MMI_ROTATION, _QUARTER)
     from_file = robot._map_data.dock_pixel
@@ -417,8 +417,8 @@ def custom(*rows):
 def deliver(robot):
     """Send commands for real, to a fake cloud."""
 
-    async def send(command):
-        await EufyCleanCoordinator.async_send_command(robot, command)
+    async def send(command, **kwargs):
+        await EufyCleanCoordinator.async_send_command(robot, command, **kwargs)
 
     robot.eufy_login.sendCloudCommand = AsyncMock()
     robot.async_send_command = AsyncMock(side_effect=send)
@@ -615,14 +615,14 @@ async def test_a_map_that_turns_during_a_save_keeps_every_zone_in_place(make_rob
     robot, stream = await loaded(make_robot)
     burst(stream, zones=_record(*_ZONE), dock=_DOCK)
     robot.async_send_command = AsyncMock(
-        side_effect=lambda _command: push(stream, tm.MMI_ROTATION, _QUARTER)
+        side_effect=lambda _command, **_: push(stream, tm.MMI_ROTATION, _QUARTER)
     )
     await robot.async_set_nogo_zones(add_walls=[(0.1, 0.1, 0.2, 0.2)])
     mine = sent_zones(robot)
     await robot.async_set_nogo_zones()
     assert sent_zones(robot) == mine
-    grown = old_header_blob([b"\x00" * 50] * 48, origin=(114, 178))
-    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(grown))
+    grown = old_header_blob([b"\x00" * 50] * 48, origin=(-114, -178))
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(grown, y_up=True))
     assert await robot.async_refresh_legacy_map()
     await robot.async_set_nogo_zones()
     assert sent_zones(robot) == mine
@@ -633,8 +633,8 @@ async def test_a_wider_map_moves_the_trail_of_a_turned_map(make_robot):
     robot, stream = await loaded(make_robot)
     push(stream, tm.MMI_ROTATION, _QUARTER)
     robot._previous_trail = [(5, 36)]  # device cell (3, 5) of 40 x 40
-    wider = old_header_blob([b"\x00" * 50] * 40)
-    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(wider))
+    wider = old_header_blob([b"\x00" * 50] * 40, origin=(-64, -128))
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=tm_parse(wider, y_up=True))
     assert await robot.async_refresh_legacy_map()
     assert robot._previous_trail == [(5, 46)]
 

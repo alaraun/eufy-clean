@@ -55,6 +55,19 @@ async def async_get_config_entry_diagnostics(
                 "last_update_success": coordinator.last_update_success,
                 "update_interval": str(coordinator.update_interval),
                 "consecutive_cloud_failures": coordinator._consecutive_cloud_failures,
+                # what the model declares for each datapoint, and which ones it
+                # reported; never a value
+                "datapoints": {
+                    dps_id: dict(desc) for dps_id, desc in coordinator.tuya_schema.items()
+                },
+                "reported_datapoints": sorted(str(key) for key in coordinator.data.raw_dps),
+                # X8 family only: the last cloud record, and bytes per cloud map layer
+                "cloud_record": coordinator.cloud_record,
+                "cloud_layers": (
+                    {str(channel): size for channel, size in coordinator.cloud_layer_sizes.items()}
+                    if coordinator.cloud_layer_sizes is not None
+                    else None
+                ),
                 # live-map state: coordinates and counters only, no secrets
                 "map": {
                     "has_map_data": map_data is not None,

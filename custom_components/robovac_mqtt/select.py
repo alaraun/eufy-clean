@@ -411,6 +411,8 @@ class RoomSelectEntity(CoordinatorEntity[EufyCleanCoordinator], SelectEntity):
         Legacy only, from the map blob's ``customRooms`` (``-1``/``0`` show as
         "Default"); novel room lists carry no per-room settings.
         """
+        if not self.coordinator.room_settings_supported:
+            return {}
         map_rooms = {room.get("id"): room for room in self.coordinator.data.rooms}
         settings: dict[str, dict[str, Any]] = {}
         for room_id, label in self._room_labels():

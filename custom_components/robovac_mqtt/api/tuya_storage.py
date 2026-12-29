@@ -16,6 +16,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from urllib.parse import quote
 
@@ -39,8 +40,9 @@ _MAP_FILE_RE = re.compile(r"(?:^|/)(\d+)-(show_map|map)_(\d+)$")
 _EXTEND_MAP_RE = re.compile(r"MAP_(\d+)", re.IGNORECASE)
 _LAYOUT_SUFFIX = "layout/lay.bin"
 
-# Layers the X8 test asks for: the base map and the room names.
-_TEST_MEDIA_LAYERS = ("2", "106")
+# Map layers the X8 keeps in the cloud, by live channel number: no-go zones, walls,
+# names, robot position, no-mop zones, room settings and their switch.
+_CLOUD_LAYERS = (104, 105, 106, 108, 110, 112, 113)
 _KEY_NAME_RE = re.compile(r"[A-Za-z_]{1,40}")
 
 # The SDK renames some of these on the way through; accept every spelling.
@@ -291,8 +293,12 @@ class TuyaMapStorage:
         client: Any,
         websession: aiohttp.ClientSession,
         run_in_executor: Any | None = None,
+        y_up: bool = False,
+        top_down: bool = False,
     ) -> None:
         self._client = client
+        # How to read an old-header file.
+        self._parse = partial(parse_map_blob, y_up=y_up, top_down=top_down)
         self._websession = websession
         # Awaitable ``fn(callable, *args)``; optional, for use outside hass.
         self._run_in_executor = run_in_executor
@@ -368,11 +374,13 @@ class TuyaMapStorage:
         )
         return entries or []
 
-    async def _log_media_layers(self, device_id: str) -> None:
-        """Log, once, whether the device answers the per-layer map calls."""
-        if self._media_logged:
-            return
-        self._media_logged = True
+    async def async_map_layers(self, device_id: str) -> dict[int, bytes]:
+        """The map layers stored in the cloud, by live channel.
+
+        A layer has the form of the live message body, ``b""`` if the cloud holds
+        none; one that could not be read is left out. The first read is logged.
+        """
+        logged, self._media_logged = self._media_logged, True
 
         async def ask(name: str, data: dict[str, Any]) -> Any:
             try:
@@ -381,30 +389,43 @@ class TuyaMapStorage:
                     data={"devId": device_id, **data},
                     version="3.0",
                 )
-            except Exception as err:  # noqa: BLE001 - a diagnostic never fails the fetch
-                _LOGGER.warning(
-                    "map test: media.%s %s failed: %s",
-                    name, data.get("mapId", ""), _error_name(err),
-                )
+            except Exception as err:  # noqa: BLE001 - the map is usable without layers
+                if not logged:
+                    _LOGGER.warning(
+                        "map test: media.%s %s failed: %s",
+                        name, data.get("mapId", ""), _error_name(err),
+                    )
                 return None
             rows = answer.get("dataList") if isinstance(answer, dict) else None
             size = sum(len(str(row)) for row in rows) if isinstance(rows, list) else 0
-            _LOGGER.warning(
-                "map test: media.%s %s -> %s, %d chars",
-                name, data.get("mapId", ""), _shape(answer), size,
-            )
+            if not logged:
+                _LOGGER.warning(
+                    "map test: media.%s %s -> %s, %d chars",
+                    name, data.get("mapId", ""), _shape(answer), size,
+                )
             return answer
 
         latest = await ask("latest", {"start": "", "size": 500})
         record = latest.get("subRecordId") if isinstance(latest, dict) else None
-        for layer in _TEST_MEDIA_LAYERS:
-            await ask(
+        layers: dict[int, bytes] = {}
+        for layer in _CLOUD_LAYERS:
+            answer = await ask(
                 "detail",
                 {
-                    "mapId": layer, "start": "0", "size": 3000, "datatype": "0",
+                    "mapId": str(layer), "start": "0", "size": 3000, "datatype": "0",
                     "subRecordId": str(record if record is not None else 1),
                 },
             )
+            rows = answer.get("dataList") if isinstance(answer, dict) else None
+            if not isinstance(rows, list):
+                continue
+            try:
+                body = b"".join(bytes.fromhex(row) for row in rows)
+            except (TypeError, ValueError):
+                _LOGGER.warning("map test: cloud layer %d is not readable", layer)
+                continue
+            layers[layer] = body
+        return layers
 
     async def async_map_version(
         self, device_id: str, map_id: int | None = None
@@ -425,8 +446,6 @@ class TuyaMapStorage:
         entries = await self._list_files(device_id)
         path = choose_map_path(entries, map_id)
         unlisted = path is None
-        if unlisted:
-            await self._log_media_layers(device_id)
 
         config = await self._get_config(device_id)
         if config is None:
@@ -478,9 +497,9 @@ class TuyaMapStorage:
         try:
             # Grid-sized pure Python plus a decompressor: not on the loop.
             if self._run_in_executor is not None:
-                parsed = await self._run_in_executor(parse_map_blob, blob)
+                parsed = await self._run_in_executor(self._parse, blob)
             else:
-                parsed = parse_map_blob(blob)
+                parsed = self._parse(blob)
         except TuyaMapError as err:
             _LOGGER.debug("Map blob for %s is unparsable: %s", device_id, err)
             _LOGGER.warning(

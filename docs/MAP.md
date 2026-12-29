@@ -111,11 +111,29 @@ every known alias and the whole path degrades cleanly to "no map" rather than ra
 - a trailer of tagged sections carrying the room table, virtual walls, forbidden zones
   and no-mop zones.
 
-The X8's file has no magic: its header starts at byte 0 and also holds the dock,
-counted from the map origin, and its rows are stored in the opposite order. It has no
-trailer, so names, zones, walls, room settings and the rotation come only from the live
-stream (below). They are kept in `.storage`, because a parked robot does not send them
-again, and dropped when a file with another map id arrives.
+The X8's file has no magic: its header starts at byte 0 and also holds the dock, and its
+rows are stored in the opposite order (not on the EV models). Its trailer can be empty and
+starts right after the grid. Names, zones, walls and room settings then come from two
+other places:
+
+- the live stream (below), kept in `.storage`, because a parked robot does not send them
+  again, and dropped when a file with another map id arrives;
+- the cloud's copy, `tuya.m.device.media.detail` with a channel number of the stream as
+  `mapId` and the `subRecordId` of `tuya.m.device.media.latest`. It fills only what the
+  robot itself has not sent, and never counts as known for a save (see *Map operations*).
+
+### Coordinates
+
+Positions are in 0.5 cm, ten to a cell. `blob_to_cell` in `api/map_stream.py` converts
+them, by `MapData.y_up`, and `cell_to_blob` back. Rows are counted from the top of the
+picture:
+
+| Map | column | row |
+|-----|--------|-----|
+| X8 Pro and other models, X8 EV models | `(x + origin_x) / 10` | `(y + origin_y) / 10` |
+| X8, X8 Hybrid (`y_up`) | `(x - origin_x) / 10` | `height - (y - origin_y) / 10` |
+
+With `y_up` the robot, the trail, the dock and the zones all use this one frame.
 
 Decompression is bounded (maximum dimensions and a decompression-ratio budget), because
 the blob is attacker-influenceable input.
@@ -142,7 +160,7 @@ session derived from the Thing SDK login. Frames are plaintext and start `55 aa`
 
 | Channel | Content |
 |---------|---------|
-| `0x64` | map parameters: dimensions, origin and dock, as six little-endian uint32 |
+| `0x64` | map parameters: dimensions, origin and dock, as six little-endian uint32; the X8 sends another form, which is not read |
 | `0x65` | room outline polygons, per room |
 | `0x67` | the dense cleaning path |
 | `0x68` | forbidden zones — one four-corner quad each, 0.5 cm units |
@@ -155,7 +173,7 @@ session derived from the Thing SDK login. Frames are plaintext and start `55 aa`
 | `0x75` | the dock pose |
 
 **Pose (`0x6c`)** is a bare length-prefixed `Pose`: `x`/`y` in 0.5 cm, `theta` in
-milliradians, relative to the dock.
+milliradians, relative to the dock (with `y_up`, a position on the map).
 
 **Trail (`0x67`)** is a dense stream of points, one 32-bit big-endian bitfield each:
 two 15-bit sign-magnitude coordinates (Y then X) plus a two-bit type in the high bits —
@@ -163,7 +181,8 @@ two 15-bit sign-magnitude coordinates (Y then X) plus a two-bit type in the high
 no separate transform and no anchoring to the last known pose. The frame header carries a
 cumulative byte offset, which is what lets the coordinator detect a gap.
 
-**Placement.** Both convert to grid cells the same way:
+**Placement.** With `y_up` both are positions in the map's own frame (see *Coordinates*).
+Elsewhere both convert to grid cells the same way:
 
 ```
 col = dock_col + x / 10
@@ -188,7 +207,8 @@ marks the dock contacts.
 
 ### Rotation
 
-The robot stores the angle set with "Rotate map" in the eufy app apart from the grid.
+The robot can store an angle for the map apart from the grid (`0x74`). The eufy app's
+"Rotate map" does not set it: the app keeps that angle on the phone.
 `api/map_rotation.py` turns the grid itself clockwise by the nearest quarter turn, with
 the rooms, zones, dock and trail, so the camera image, the card and room lookup need no
 rotation of their own. `MapData.rotation` records it. Device coordinates pass through
@@ -196,7 +216,7 @@ rotation of their own. `MapData.rotation` records it. Device coordinates pass th
 
 ### Frame changes
 
-The dock pose on `0x75` is **map-relative**, so when the device grows or rewrites the
+The dock pose on `0x75` is **map-relative** (it is not used with `y_up`), so when the device grows or rewrites the
 map the whole frame shifts underneath the points already held. The coordinator
 differences consecutive frames, re-projects the cells it is holding, and emits a trail
 `reset` — which is why a websocket client must draw the list it is given rather than

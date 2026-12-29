@@ -1071,17 +1071,21 @@ async def test_a_raw_room_command_does_not_hide_an_edit(make_robot, command, fie
 
 
 async def on_map_seven(make_robot):
-    """A robot that told its zones for cid 7, and whose downloads are held back."""
+    """A robot that told its zones for map 7, and whose downloads are held back."""
     robot, stream = await loaded(make_robot)
     robot._storage_loaded = True
     burst(stream, zones=_record(*_ZONE), dock=_DOCK)
-    robot._handle_dps({"125": json.dumps({"cid": 7})})
-    robot._spawn = lambda coro, _name: coro.close()
+    robot._handle_dps(operation("autoClean", 1))
+    robot._spawn = MagicMock(side_effect=lambda coro, _name: coro.close())
     return robot, stream
 
 
-async def refused(robot, cid, match):
-    robot.eufy_login.getCloudDevice = AsyncMock(return_value={"125": json.dumps({"cid": cid})})
+def operation(method, stamp, result="O"):
+    return {"124": json.dumps({"method": method, "result": result, "timestamp": stamp})}
+
+
+async def refused(robot, dps, match):
+    robot.eufy_login.getCloudDevice = AsyncMock(return_value=dps)
     with pytest.raises(HomeAssistantError, match=match):
         await robot.async_set_nogo_zones(add_walls=[(0.1, 0.1, 0.2, 0.2)])
     robot.async_send_command.assert_not_called()
@@ -1090,54 +1094,116 @@ async def refused(robot, cid, match):
 @pytest.mark.asyncio
 async def test_a_map_change_seen_before_a_save_refuses_it(make_robot):
     robot, _ = await on_map_seven(make_robot)
-    await refused(robot, 8, "changed in the")
+    await refused(robot, operation("loadMap", 2), "changed in the")
 
 
 @pytest.mark.asyncio
 async def test_no_save_while_the_file_of_the_new_map_is_missing(make_robot):
     robot, stream = await on_map_seven(make_robot)
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
+    robot._handle_dps(operation("loadMap", 2))
+    robot._spawn.assert_called_once()
     burst(stream, dock=_DOCK)
     assert robot.nogo_zones_supported
-    # The same cid again takes nothing back.
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
-    assert robot.nogo_zones_supported
-    await refused(robot, 8, "another map")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("during_download", [False, True])
-async def test_a_late_file_of_the_old_map_allows_no_save(make_robot, during_download):
-    robot, _ = await on_map_seven(make_robot)
-    robot._map_refresh_in_progress = during_download
-    robot._schedule_map_state_save = MagicMock()
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
-    robot._schedule_map_state_save.assert_called()
-    robot._map_refresh_in_progress = False
+    # A late file of the old map changes nothing.
     robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(7))
     assert await robot.async_refresh_legacy_map()
-    assert robot._fetched_map_cid == 8
-    assert not robot.nogo_zones_supported
+    await refused(robot, operation("loadMap", 2), "another map")
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(8))
+    assert await robot.async_refresh_legacy_map()
+    assert not robot._map_switched
 
 
 @pytest.mark.asyncio
-async def test_every_change_of_the_map_counts(make_robot):
-    robot, stream = await on_map_seven(make_robot)
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
-    robot._handle_dps({"125": json.dumps({"cid": 7})})
-    burst(stream, zones=_record(*_ZONE), dock=_DOCK)
-    assert robot.nogo_zones_supported
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
-    assert not robot.nogo_zones_supported
+@pytest.mark.parametrize(("found", "switched"), [(True, False), (False, True)])
+async def test_the_file_stored_after_a_clean_is_the_loaded_map(make_robot, found, switched):
+    """Loading another map and the first one again ends on the same id."""
+    robot, _ = await on_map_seven(make_robot)
+    robot._handle_dps(operation("loadMap", 2))
+    robot._handle_dps(operation("loadMap", 3))
+    robot._map_storage.async_map_version = AsyncMock(return_value=None)
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(7) if found else None)
+    await robot._async_legacy_map_freshness()
+    assert robot._map_switched is switched
 
 
 @pytest.mark.asyncio
-async def test_a_map_file_with_layers_needs_no_forgetting(make_robot):
+async def test_a_map_change_counts_once(make_robot):
+    robot, _ = await on_map_seven(make_robot)
+    robot._handle_dps(operation("loadMap", 2))
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(8))
+    assert await robot.async_refresh_legacy_map()
+    robot._handle_dps(operation("autoClean", 3))
+    assert not robot._map_switched
+    assert [call.args[1] for call in robot._spawn.call_args_list].count("map_refresh") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_map_change_is_none(make_robot):
+    robot, _ = await on_map_seven(make_robot)
+    robot._handle_dps(operation("loadMap", 2, "F"))
+    assert not robot._map_switched
+    robot._spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_map_change_with_layers_in_the_file_needs_no_guard(make_robot):
     robot, _ = await on_map_seven(make_robot)
     robot._map_has_layers = True
-    known = set(robot._live_layers.known)
-    robot._handle_dps({"125": json.dumps({"cid": 8})})
-    assert robot._live_layers.known == known
+    robot._handle_dps(operation("loadMap", 2))
+    assert not robot._map_switched
+
+
+# ── Faults and suction ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("model", ["T2261", "T2262EV"])
+@pytest.mark.parametrize("status", ["standby", "Sleeping", "Locating"])
+def test_a_fault_of_a_standing_x8_is_shown(model, status):
+    state, _ = update_state_legacy(VacuumState(device_model=model), {"15": status, "106": 3})
+    assert state.activity == "error"
+    state, _ = update_state_legacy(state, {"104": 80})
+    assert state.activity == "error"
+    state, _ = update_state_legacy(state, {"106": 0})
+    assert state.activity == {"Locating": "cleaning"}.get(status, "idle")
+
+
+@pytest.mark.parametrize(
+    ("model", "status", "activity"),
+    [("T2261", "Running", "cleaning"), ("T2261", "Charging", "docked"), ("T2266", "standby", "idle")],
+)
+def test_other_states_with_an_error_code_stay(model, status, activity):
+    state, _ = update_state_legacy(VacuumState(device_model=model), {"15": status, "106": 3})
+    assert state.activity == activity
+
+
+@pytest.mark.parametrize("dps_id", ["101", "131"])
+def test_homing_and_manual_driving_hide_a_fault(dps_id):
+    state = VacuumState(device_model="T2261")
+    state, _ = update_state_legacy(state, {"15": "standby", "106": 3})
+    state, _ = update_state_legacy(state, {dps_id: True})
+    assert state.activity == "idle"
+    state, _ = update_state_legacy(state, {dps_id: False})
+    assert state.activity == "error"
+
+
+def test_a_fault_that_comes_later_is_shown():
+    state, _ = update_state_legacy(VacuumState(device_model="T2261"), {"15": "standby"})
+    state, _ = update_state_legacy(state, {"106": 3})
+    assert state.activity == "error"
+    state, _ = update_state_legacy(state, {"15": "Running", "106": 0})
+    assert state.activity == "cleaning"
+
+
+@pytest.mark.parametrize(
+    ("model", "speeds"),
+    [("T2261", ["Max", "Turbo", "Standard", "Quiet"]),
+     ("T2266", ["Max", "Turbo", "Standard", "Quiet", "speed5", "speed6"])],
+)
+def test_an_x8_offers_the_suction_levels_of_the_app(make_robot, model, speeds):
+    robot = make_robot(model)
+    declared = ["Max", "Turbo", "Standard", "Quiet", "speed5", "speed6"]
+    robot.tuya_schema = {"102": {"code": "CleanSpeed", "type": "Enum", "range": declared}}
+    assert robot.legacy_fan_speeds == speeds
 
 
 @pytest.mark.asyncio

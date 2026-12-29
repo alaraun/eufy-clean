@@ -46,6 +46,7 @@ class LiveLayers:
         self._last_op: str | None = None
         # After a restart the next report may hide operations that came before it.
         self._gap = False
+        self._switched = False
 
     def start(self, value: Any) -> None:
         """Begin from the DPS 124 value held once the stored state is read.
@@ -117,7 +118,13 @@ class LiveLayers:
         # A refused edit of ours leaves the robot with something else than we hold.
         if method in _EDITS and (own is None or doc.get("result") == "F"):
             self.forget(_EDITS[method])
+            self._switched |= method == "loadMap" and doc.get("result") != "F"
         return own
+
+    def take_map_switch(self) -> bool:
+        """Whether the robot loaded another map since the last call."""
+        switched, self._switched = self._switched, False
+        return switched
 
     def dump(self) -> dict[str, Any]:
         """The state to keep across a restart."""

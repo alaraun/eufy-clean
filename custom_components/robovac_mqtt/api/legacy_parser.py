@@ -67,6 +67,9 @@ def update_state_legacy(
         code: _resolve_stat_dps(schema, code, default)
         for code, default in LEGACY_STAT_DPS_BY_CODE.items()
     }
+    if stat_dps["consumables"] is None and is_x8_hybrid(state.device_model):
+        # Read by number, as in the app: a T2261 declares it as "areaClean".
+        stat_dps["consumables"] = LEGACY_DPS_MAP["CONSUMABLES"]
 
     for key, value in dps.items():
         if key == LEGACY_DPS_MAP["WORK_STATUS"]:  # "15"

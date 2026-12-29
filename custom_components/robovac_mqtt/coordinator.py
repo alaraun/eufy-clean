@@ -149,7 +149,7 @@ from .models import VacuumState
 from .p2p_map import P2PMapFeed
 from .profiles import DeviceProfile, get_device_profile, is_x8_hybrid
 from .proto.cloud.app_device_info_pb2 import DeviceInfo as AppDeviceInfo
-from .utils import decode
+from .utils import clamp_clean_times, decode
 from .video_stream import RobotVideo
 
 _LOGGER = logging.getLogger(__name__)
@@ -754,7 +754,12 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 )
                 kwargs.pop("map_id", None)  # not part of the selectZonesClean doc
             if command in ("start_auto", "clean_spot"):
-                kwargs["by_map_op"] = is_x8_hybrid(self.device_model)
+                # Map operations need the cloud, so a LAN robot takes the work mode. That
+                # has no number of passes: more than one needs the map operation.
+                kwargs["by_map_op"] = is_x8_hybrid(self.device_model) and (
+                    self.connection_type != "local"
+                    or clamp_clean_times(kwargs.get("clean_times")) > 1
+                )
             return build_legacy_command(command, schema=self.tuya_schema, **kwargs)
         kwargs.setdefault("model", self.device_model)
         return build_command(
@@ -4712,7 +4717,11 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return
         map_operation = command_dict.get(LEGACY_DPS_MAP["MAP_OPERATIONS"])
         if self.api_type != "legacy" or map_operation is None:
-            await self._async_deliver_command(command_dict, wait=wait)
+            full_clean = command_dict.get(LEGACY_DPS_MAP["WORK_MODE"]) == "auto"
+            if self.api_type == "legacy" and full_clean and self._stops_before("autoClean"):
+                await self._async_stop_then_deliver(command_dict, wait=wait)
+            else:
+                await self._async_deliver_command(command_dict, wait=wait)
             return
         method = (_decode_raw_json(map_operation) or {}).get("method")
         stop_first = self._stops_before(method)

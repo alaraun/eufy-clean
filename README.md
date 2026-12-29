@@ -146,7 +146,9 @@ app changes from the cloud every 30 s, because the robot does not send them on t
 The map can be turned against the eufy app: the app keeps its "Rotate map" setting on the
 phone. Suction, water level and repeat count per room are offered on these two models only
 if the robot reports support for them, as in the app. Without it, a room clean takes one
-`clean_times` for all its rooms.
+`clean_times` for all its rooms. With the local transport a full clean and a spot clean
+start over the LAN; room and zone cleans, map changes and cleans with more than one pass
+always go through the Tuya cloud.
 
 ### Accessory Reset Buttons
 Dedicated reset buttons for each consumable (filter, side brush, rolling brush, sensors, mop, cleaning tray).

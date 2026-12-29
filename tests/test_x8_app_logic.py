@@ -201,6 +201,139 @@ def test_the_t2266_cleans_as_before(make_robot, command, mode):
     assert make_robot("T2266").build_device_command(command) == {"2": True, "5": mode}
 
 
+_CLEAN_SCHEMA = {
+    "2": {"code": "power_go"},
+    "5": {"code": "mode", "range": ["auto", "room", "zone", "spot"]},
+    "116": {"code": "areaClean", "type": "raw"},
+    "124": {"code": "mapOperations", "type": "raw"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "mode"), [("start_auto", "auto"), ("clean_spot", "spot")])
+async def test_a_lan_x8_starts_without_the_cloud(make_robot, command, mode):
+    robot = make_robot("T2261")
+    robot.connection_type, robot.tuya_schema = "local", _CLEAN_SCHEMA
+    robot.client = AsyncMock()
+    robot.eufy_login = MagicMock(tuya_client=None)
+    await EufyCleanCoordinator.async_send_command(robot, robot.build_device_command(command))
+    robot.client.send_command.assert_awaited_once_with({"2": True, "5": mode})
+    assert robot.eufy_login.mock_calls == []
+    # After a fall-back to the cloud it is the app's command again.
+    robot.connection_type = "cloud"
+    assert list(robot.build_device_command(command)) == ["124"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "command", "activity", "stops"),
+    [
+        ("T2261", "start_auto", "returning", True),
+        ("T2261", "start_auto", "docked", False),
+        ("T2261", "start_auto", "cleaning", False),
+        ("T2261", "clean_spot", "returning", False),
+        ("T2261", "return_to_base", "returning", False),
+        ("T2266", "start_auto", "returning", False),
+    ],
+)
+async def test_a_returning_lan_x8_is_stopped_first(make_robot, model, command, activity, stops):
+    robot = make_robot(model)
+    robot.connection_type, robot.data.activity = "local", activity
+    robot.eufy_login.getCloudDevice = AsyncMock(side_effect=OSError)
+    robot._async_deliver_command = AsyncMock()
+    built = robot.build_device_command(command)
+    with patch(f"{_MOD}.asyncio.sleep", AsyncMock()) as sleep:
+        await EufyCleanCoordinator.async_send_command(robot, built)
+    sent = [call.args[0] for call in robot._async_deliver_command.await_args_list]
+    assert sent == ([{"2": False}] if stops else []) + [built]
+    assert [call.args[0] for call in sleep.await_args_list] == ([0.5] if stops else [])
+    robot.eufy_login.getCloudDevice.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("command", "method", "mode"),
+    [("start_auto", "autoClean", "auto"), ("clean_spot", "spot", "spot")],
+)
+def test_a_lan_x8_keeps_the_number_of_passes(make_robot, command, method, mode):
+    robot = make_robot("T2261")
+    robot.connection_type, robot.tuya_schema = "local", _CLEAN_SCHEMA
+    doc = _decode_raw_json(robot.build_device_command(command, clean_times=2)["124"])
+    assert (doc["method"], doc["data"]) == (method, {"cleanTimes": 2})
+    for once in (1, "1", 0, None):
+        assert robot.build_device_command(command, clean_times=once) == {"2": True, "5": mode}
+
+
+@pytest.mark.parametrize(
+    ("model", "passes", "sent"), [("T2262", 3, 3), ("T2261", "2", 2), ("T2266", 2, None)]
+)
+def test_which_lan_robot_sends_passes(make_robot, model, passes, sent):
+    robot = make_robot(model)
+    robot.connection_type = "local"
+    built = robot.build_device_command("start_auto", clean_times=passes)
+    if sent is None:
+        assert built == {"2": True, "5": "auto"}
+    else:
+        assert _decode_raw_json(built["124"])["data"] == {"cleanTimes": sent}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [True, False])
+async def test_the_stop_waits_and_the_lan_start_keeps_wait(make_robot, wait):
+    robot = make_robot("T2261")
+    robot.connection_type, robot.data.activity = "local", "returning"
+    robot._async_deliver_command = AsyncMock()
+    with patch(f"{_MOD}.asyncio.sleep", AsyncMock()):
+        await EufyCleanCoordinator.async_send_command(
+            robot, robot.build_device_command("start_auto"), wait=wait
+        )
+    waits = [call.kwargs["wait"] for call in robot._async_deliver_command.await_args_list]
+    assert waits == [True, wait]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_lan_start_sends_the_robot_home(make_robot):
+    robot, sent = await sending(make_robot, "returning", failing=("5",))
+    robot.connection_type = "local"
+    with patch(f"{_MOD}.asyncio.sleep", AsyncMock()), pytest.raises(HomeAssistantError):
+        await EufyCleanCoordinator.async_send_command(
+            robot, robot.build_device_command("start_auto")
+        )
+    assert sent == [{"2": False}, {"2": True, "5": "auto"}, {"101": True}]
+
+
+_WEAR = json.dumps({"consumable": {"duration": {"SB": 7, "RB": 8, "FM": 9, "SS": 3, "TR": 1}}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection", ["cloud", "local"])
+async def test_the_x8_wear_is_read_by_number(make_robot, connection):
+    robot = make_robot("T2261")
+    robot.connection_type, robot.tuya_schema = connection, _CLEAN_SCHEMA
+    robot.eufy_login.getCloudDevice = AsyncMock(return_value={"116": _WEAR})
+    await robot._async_read_cloud_only()
+    used = robot.data.accessories
+    assert (used.side_brush_usage, used.main_brush_usage, used.filter_usage, used.sensor_usage) == (
+        7, 8, 9, 3,
+    )
+    assert "accessories" in robot.data.received_fields
+
+
+@pytest.mark.parametrize(
+    ("model", "schema", "dps", "read"),
+    [
+        ("T2262", _CLEAN_SCHEMA, {"116": _WEAR}, True),
+        ("T2266", _CLEAN_SCHEMA, {"116": _WEAR}, False),
+        # A robot that names its datapoint is taken at its word.
+        ("T2261", {"150": {"code": "consumables"}}, {"150": _WEAR}, True),
+        ("T2261", {"150": {"code": "consumables"}}, {"116": _WEAR}, False),
+        ("T2261", _CLEAN_SCHEMA, {"116": json.dumps({"areaClean": {}})}, False),
+    ],
+)
+def test_which_datapoint_holds_the_wear(model, schema, dps, read):
+    state, _ = update_state_legacy(VacuumState(device_model=model), dps, schema)
+    assert ("accessories" in state.received_fields) is read
+
+
 @pytest.mark.parametrize("command", ["start_auto", "clean_spot"])
 def test_a_robot_without_map_operations_uses_the_work_mode(command):
     built = build_legacy_command(command, schema={"5": {}, "2": {}}, by_map_op=True)

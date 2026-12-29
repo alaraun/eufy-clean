@@ -1182,14 +1182,41 @@ def test_other_states_with_an_error_code_stay(model, status, activity):
     assert state.activity == activity
 
 
-@pytest.mark.parametrize("dps_id", ["101", "131"])
-def test_homing_and_manual_driving_hide_a_fault(dps_id):
+@pytest.mark.parametrize(("dps_id", "shown"), [("101", "docked"), ("131", "idle")])
+def test_homing_and_manual_driving_hide_a_fault(dps_id, shown):
     state = VacuumState(device_model="T2261")
     state, _ = update_state_legacy(state, {"15": "standby", "106": 3})
     state, _ = update_state_legacy(state, {dps_id: True})
-    assert state.activity == "idle"
+    assert state.activity == shown
     state, _ = update_state_legacy(state, {dps_id: False})
     assert state.activity == "error"
+
+
+@pytest.mark.parametrize("model", ["T2261", "T2262EV"])
+@pytest.mark.parametrize("status", ["standby", "Sleeping"])
+def test_a_standing_x8_that_was_sent_home_is_docked(model, status):
+    state, _ = update_state_legacy(VacuumState(device_model=model), {"15": status, "101": True})
+    assert (state.activity, state.charging) == ("docked", False)
+    state, _ = update_state_legacy(state, {"104": 80})
+    assert state.activity == "docked"
+    state, _ = update_state_legacy(state, {"101": False})
+    assert state.activity == "idle"
+
+
+@pytest.mark.parametrize(
+    ("model", "dps", "activity"),
+    [
+        ("T2261", {"15": "Running", "101": True}, "cleaning"),
+        ("T2261", {"15": "Recharge", "101": True}, "returning"),
+        ("T2261", {"15": "Locating", "101": True}, "cleaning"),
+        ("T2261", {"15": "standby", "101": True, "131": True}, "idle"),
+        ("T2261", {"15": "standby"}, "idle"),
+        ("T2266", {"15": "standby", "101": True}, "idle"),
+    ],
+)
+def test_other_states_of_a_robot_sent_home_stay(model, dps, activity):
+    state, _ = update_state_legacy(VacuumState(device_model=model), dps)
+    assert state.activity == activity
 
 
 def test_a_fault_that_comes_later_is_shown():

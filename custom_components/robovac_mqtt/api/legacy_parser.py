@@ -140,17 +140,30 @@ def update_state_legacy(
         changes["task_status"] = "Mapping"
         received.add("task_status")
 
-    # An X8 has no fault status: it stands still and reports a code.
+    # A standing X8 reports a fault, or that it was sent home, beside its status.
     if is_x8_hybrid(state.device_model):
-        status = LEGACY_DPS_MAP["WORK_STATUS"]
-        standing = str(raw.get(status)).lower() in ("standby", "sleeping", "locating")
-        # Homing and manual driving hide the fault, as in the eufy app.
-        hidden = raw.get(LEGACY_DPS_MAP["GO_HOME"]) or raw.get(_X8_MANUAL_DRIVE_DPS)
-        if standing and not hidden and changes.get("error_code", state.error_code):
+        key = LEGACY_DPS_MAP["WORK_STATUS"]
+        status = str(raw.get(key)).lower()
+        standing = status in ("standby", "sleeping", "locating")
+        # As in the eufy app, homing and manual driving hide the fault.
+        homing = raw.get(LEGACY_DPS_MAP["GO_HOME"])
+        manual = raw.get(_X8_MANUAL_DRIVE_DPS)
+        if (
+            standing
+            and not (homing or manual)
+            and changes.get("error_code", state.error_code)
+        ):
             changes["activity"] = "error"
             received.add("activity")
-        elif standing and state.activity == "error" and "activity" not in changes:
-            _process_work_status(raw[status], changes, received)
+        elif standing and status != "locating" and homing and not manual:
+            changes["activity"] = "docked"
+            received.add("activity")
+        elif (
+            standing
+            and state.activity in ("error", "docked")
+            and "activity" not in changes
+        ):
+            _process_work_status(raw[key], changes, received)
 
     if received != state.received_fields:
         changes["received_fields"] = received

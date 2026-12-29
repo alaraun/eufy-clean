@@ -1846,3 +1846,19 @@ def test_teardown_cancels_the_pending_unavailable_timer(login):
     # Late events from paho's queue are ignored.
     coordinator._on_connection_change(False, None)
     assert coordinator._connection_loss_cancel is None
+
+
+async def test_an_x8_schedule_suction_takes_the_robots_spelling(hass, login):
+    """Read in our spelling, written in the one its schema declares."""
+    timer = {**_X8_ROOMS, "dps": {**_X8_ROOMS["dps"], "130": "turbo"}}
+    coordinator = _legacy_schedule_coordinator(hass, login, [timer], deviceModel="T2261")
+    coordinator.tuya_schema = {"130": {"range": ["max", "turbo", "standard", "quiet"]}}
+    assert coordinator.data.schedules[0]["suction"] == "Turbo"
+
+    await coordinator.async_set_schedule(schedule_id=8, time="10:00")
+    assert _sent_timer(coordinator)[1]["dps"]["130"] == "turbo"
+
+
+def test_the_level_in_the_document_wins_over_dps_130():
+    timer = {**_KITCHEN_HALL_WEEKDAYS, "dps": {**_KITCHEN_HALL_WEEKDAYS["dps"], "130": "Quiet"}}
+    assert parse_legacy_schedules([timer])[0]["suction"] == "Max"

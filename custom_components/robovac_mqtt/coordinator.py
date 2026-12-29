@@ -538,7 +538,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._map_storage: TuyaMapStorage | None = None
         # The robot loaded another map, whose file has not been read yet.
         self._map_switched = False
-        # A clean has ended since then.
+        # The robot has cleaned since then, and that clean has ended.
+        self._cleaned_since_switch = False
         self._clean_ended_since_switch = False
         # async_load_storage runs AFTER the first DPS parse.
         self._storage_loaded = False
@@ -1747,7 +1748,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if self.api_type != "legacy":
             return
         self._cancel_legacy_map_freshness_checks()
-        self._clean_ended_since_switch = True
+        # A drive home or locating is not a clean.
+        self._clean_ended_since_switch = self._cleaned_since_switch
         # A fresh clean must not inherit a parked failure count.
         self._map_freshness_failures = 0
         for delay in _LEGACY_MAP_POST_CLEAN_CHECKS:
@@ -1757,7 +1759,12 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
 
     async def _async_refresh_map_after_clean(self) -> None:
         """Read the map again; a robot stores the map it uses when a clean ends."""
-        if await self.async_refresh_legacy_map() and self._clean_ended_since_switch:
+        # A clean that ends during the download may not be in the file yet.
+        ended = self._clean_ended_since_switch
+        if (
+            await self.async_refresh_legacy_map()
+            and ended and self._clean_ended_since_switch
+        ):
             self._map_switched = False
 
     async def _async_legacy_map_freshness(self, _now: Any = None) -> None:
@@ -2272,7 +2279,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             ]
         self._own_map_operations = waiting
         if self._live_layers.take_map_switch() and not self._map_has_layers:
-            self._map_switched, self._clean_ended_since_switch = True, False
+            self._map_switched = True
+            self._cleaned_since_switch = self._clean_ended_since_switch = False
             if not self._map_refresh_in_progress:
                 self._spawn(self.async_refresh_legacy_map(), "map_refresh")
         self._schedule_map_state_save()
@@ -3409,6 +3417,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         if "activity" not in changes:
             return False
         visible_change = new_state.activity != prev_activity
+        if new_state.activity == "cleaning" and new_state.task_status == "Running":
+            self._cleaned_since_switch = True
 
         if (
             new_state.activity == "error"

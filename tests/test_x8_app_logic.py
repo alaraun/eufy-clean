@@ -1124,6 +1124,7 @@ async def test_the_file_stored_after_a_clean_is_the_loaded_map(
     robot._handle_dps(operation("loadMap", 2))
     robot._handle_dps(operation("loadMap", 3))
     with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        robot._handle_dps({"15": "Running"})
         robot._schedule_legacy_map_freshness_checks()
     robot._map_storage.async_map_version = AsyncMock(return_value=listed)
     robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(7) if found else None)
@@ -1378,7 +1379,8 @@ async def test_the_check_of_an_earlier_clean_does_not_end_a_map_change(make_robo
     robot._map_storage.async_map_version = AsyncMock(return_value=None)
     robot._map_storage.async_map_layers = AsyncMock(return_value={})
     with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
-        robot._schedule_legacy_map_freshness_checks()
+        robot._handle_dps({"15": "Running"})
+        robot._handle_dps({"15": "Charging"})
     if not during:
         robot._handle_dps(operation("loadMap", 2))
 
@@ -1426,3 +1428,44 @@ async def test_only_a_fault_during_an_x8_clean_is_a_stop(make_robot, model, befo
     assert robot.data.activity == "error"
     assert robot._dock_arrival_time is None
     later.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("moves", "switched"),
+    [
+        ([{"15": "Recharge"}, {"15": "Charging"}], True),
+        ([{"15": "Locating"}, {"15": "standby"}], True),
+        ([{"15": "Running"}, {"15": "Recharge"}, {"15": "Charging"}], False),
+    ],
+    ids=["sent home", "located", "cleaned"],
+)
+async def test_only_a_clean_ends_a_map_change(make_robot, moves, switched):
+    robot, _ = await on_map_seven(make_robot)
+    robot._map_storage.async_map_version = AsyncMock(return_value=None)
+    robot._map_storage.async_map_layers = AsyncMock(return_value={})
+    robot._map_storage.async_fetch_map = AsyncMock(return_value=_file_of(7))
+    robot._handle_dps(operation("loadMap", 2))
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        for dps in moves:
+            robot._handle_dps(dps)
+    await robot._async_legacy_map_freshness()
+    assert robot._map_switched is switched
+
+
+@pytest.mark.asyncio
+async def test_a_clean_that_ends_during_the_download_does_not_end_a_map_change(make_robot):
+    robot, _ = await on_map_seven(make_robot)
+    robot._map_storage.async_map_version = AsyncMock(return_value=None)
+    robot._map_storage.async_map_layers = AsyncMock(return_value={})
+    robot._handle_dps(operation("loadMap", 2))
+    robot._handle_dps({"15": "Running"})
+
+    async def old_file(*_args):
+        robot._handle_dps({"15": "Charging"})
+        return _file_of(7)
+
+    robot._map_storage.async_fetch_map = old_file
+    with patch(f"{_MOD}.async_call_later", return_value=MagicMock()):
+        await robot._async_legacy_map_freshness()
+    assert robot._map_switched

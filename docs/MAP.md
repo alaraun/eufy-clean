@@ -270,8 +270,9 @@ shows only the newest operation, so any change of it while Home Assistant was of
 as an edit too. It is read from the cloud right before each of these writes, and every
 30 s on the local transport, whose socket does not carry it.
 
-After another map was loaded, such a robot takes no write until the file of a map with
-another id has arrived, or the file was read again after the end of a later clean.
+After another map was loaded, neither write is sent to such a robot until the file of a
+map with another id has arrived, or the file was read again after the end of a later
+clean. A restart of Home Assistant ends this too.
 
 The `set_nogo_zones` command (`vacuum.send_command`) therefore addresses existing
 shapes **by index** into the current geometry revision, refuses to move and remove the

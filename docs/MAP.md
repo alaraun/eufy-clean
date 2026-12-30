@@ -113,14 +113,31 @@ every known alias and the whole path degrades cleanly to "no map" rather than ra
 
 The X8's file has no magic: its header starts at byte 0 and also holds the dock, and its
 rows are stored in the opposite order (not on the EV models). Its trailer can be empty and
-starts right after the grid. Names, zones, walls and room settings then come from two
+starts right after the grid. Names, zones, walls and room settings then come from three
 other places:
 
 - the live stream (below), kept in `.storage`, because a parked robot does not send them
   again, and dropped when a file with another map id arrives;
+- a map file the robot announces (*Announced map files*), kept in the same way;
 - the cloud's copy, `tuya.m.device.media.detail` with a channel number of the stream as
   `mapId` and the `subRecordId` of `tuya.m.device.media.latest`. It fills only what the
   robot itself has not sent, and never counts as known for a save (see *Map operations*).
+
+### Announced map files
+
+The eufy app also loads a map file when an X8 announces one. The message comes on the
+MQTT topic `smart/mb/in/<device_id>`, encrypted with the device's local key (version 2.2:
+AES-ECB with a CRC32, version 2.3: AES-GCM), as protocol 601 with the storage path in
+`data.mapPath`. `api/tuya_mqtt.py` reads it on the connection of the live stream, for the
+X8 and X8 Hybrid only. If the broker drops the connection over this topic, the next one
+goes without it. Version 2.3 and the access to the topic are verified on a T2266; version
+2.2 and protocol 601 are declared from the eufy app, not verified on hardware.
+
+Names in an announced file replace those held. Its zones and walls do so only while that
+kind is not known, because the file can be older than the last save. They are shown but
+never count as known for a save (see *Map operations*). Names and zones held from an
+announced file also win over a stored file read later, until the next announcement, live
+burst or file of another map.
 
 ### Coordinates
 
@@ -262,8 +279,8 @@ Per-room settings behave the same way: `customRooms` is replace-all, and one una
 value voids the entire write. Room *renames* are the exception — they address a single
 room.
 
-Because of that, both writes are refused while the stored set is not known. A map file
-with a trailer carries it. Without one, `api/live_layers.py` follows the live stream:
+Because of that, both writes are refused while the stored set is not known. A map file in
+the newer format carries it. Without one, `api/live_layers.py` follows the live stream:
 the zones count as known after a complete burst at the start of a clean, and no longer
 once DPS 124 reports a map edit made elsewhere, such as in the eufy app. That datapoint
 shows only the newest operation, so any change of it while Home Assistant was off counts

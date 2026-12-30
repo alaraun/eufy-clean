@@ -11,10 +11,16 @@ import json
 import logging
 import os
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import paho.mqtt.client as mqtt
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from homeassistant.util.ssl import client_context
 
 from ..const import TUYA_THING_CHKEY, TUYA_THING_CLIENT_ID, TUYA_THING_SALT
@@ -71,6 +77,9 @@ MMI_CUSTOM_ROOMS_ENABLED = 0x71
 MMI_GLOBAL_ROOM = 0x73
 MMI_ROTATION = 0x74
 MMI_DOCK_POSE = 0x75
+
+# Device message: the robot stored a map file.
+PROTOCOL_MAP_FILE = 601
 
 _MMI_HEADER = 23  # 55aa .. channel@10, clear_type@11, offset@17, nbytes@21, body@23
 
@@ -403,6 +412,40 @@ def decode_dock_pose(body: bytes) -> dict[str, int] | None:
     return None
 
 
+def decode_device_message(payload: bytes, local_key: str) -> dict[str, Any] | None:
+    """Decrypt a ``smart/mb/in/<devId>`` message, or ``None``.
+
+    Version (3), then for 2.2: CRC32 (4), sequence (4), origin (4), AES-ECB; for
+    2.3: sequence (4), origin (4), one byte, nonce (12), AES-GCM over that header.
+    """
+    version, key = payload[:3], local_key.encode()
+    try:
+        if version == b"2.2":
+            if zlib.crc32(payload[7:]) != int.from_bytes(payload[3:7], "big"):
+                return None
+            decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+            padded = decryptor.update(payload[15:]) + decryptor.finalize()
+            unpadder = padding.PKCS7(128).unpadder()
+            plain = unpadder.update(padded) + unpadder.finalize()
+        elif version == b"2.3":
+            plain = AESGCM(key).decrypt(payload[12:24], payload[24:], payload[:12])
+        else:
+            return None
+        message = json.loads(plain)
+    except (InvalidTag, ValueError):
+        return None
+    return message if isinstance(message, dict) else None
+
+
+def pushed_map_path(message: dict[str, Any]) -> str | None:
+    """The storage path of the map file a device message announces, if it is one."""
+    data = message.get("data")
+    if message.get("protocol") != PROTOCOL_MAP_FILE or not isinstance(data, dict):
+        return None
+    path = data.get("mapPath")
+    return path if isinstance(path, str) and path.strip("/") else None
+
+
 @dataclass
 class ConnectParams:
     host: str
@@ -456,8 +499,16 @@ class TuyaMobileMQTT:
         on_frame: Callable[[bytes], None] | None = None,
         on_trail: Callable[[int, list[tuple[int, int, int]]], None] | None = None,
         on_meta: Callable[[int, bytes], None] | None = None,
+        device_topic: str | None = None,
+        local_key: str = "",
+        on_device_message: Callable[[dict[str, Any] | None], None] | None = None,
     ) -> None:
         self._params = params
+        # Optional second topic: encrypted messages about the device itself.
+        self._device_topic = device_topic
+        self._local_key = local_key
+        self._on_device_message = on_device_message
+        self._device_mid: int | None = None
         self._on_pose = on_pose
         self._on_connect_result = on_connect_result
         # Optional raw-payload hook, invoked before decoding.
@@ -524,12 +575,23 @@ class TuyaMobileMQTT:
                 _LOGGER.debug("on_connect_result callback raised", exc_info=True)
         if rc == 0:
             client.subscribe(self._params.sub_topic, qos=1)
+            if self._device_topic and self._device_mid is not None:
+                # Dropped before the answer: it must not cost the live stream.
+                _LOGGER.warning("map test: device topic given up")
+                self._device_topic = None
+            if self._device_topic:
+                _, self._device_mid = client.subscribe(self._device_topic, qos=1)
             _LOGGER.debug("Tuya mobile-MQTT connected; subscribed %s", self._params.sub_topic)
         else:
             _LOGGER.debug("Tuya mobile-MQTT CONNACK rc=%s (auth/session)", rc)
 
     def _handle_subscribe(self, client, userdata, mid, reason_codes=None, properties=None):
         """Record the SUBACK; CONNACK rc=0 alone only proves authentication."""
+        if self._device_mid is not None and mid == self._device_mid:
+            self._device_mid = None
+            if any(getattr(code, "is_failure", False) for code in reason_codes or ()):
+                _LOGGER.warning("map test: device topic refused")
+            return
         self.subscribed = not any(
             getattr(code, "is_failure", False) for code in reason_codes or ()
         )
@@ -537,6 +599,15 @@ class TuyaMobileMQTT:
 
     def _handle_message(self, client, userdata, msg):
         payload = msg.payload or b""
+        if self._device_topic and getattr(msg, "topic", None) == self._device_topic:
+            if self._on_device_message is not None:
+                try:
+                    self._on_device_message(
+                        decode_device_message(payload, self._local_key)
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("on_device_message callback raised", exc_info=True)
+            return
         self.frames += 1
         self.last_frame_ts = time.time()
         # The decode callbacks log only on success; this separates "nothing

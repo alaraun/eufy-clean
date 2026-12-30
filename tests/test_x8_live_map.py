@@ -126,8 +126,7 @@ async def test_a_stream_that_cannot_start_is_reported(make_robot, caplog):
 
 @pytest.mark.parametrize(("code", "granted"), [(1, True), (128, False)])
 def test_a_refused_subscription_is_not_called_subscribed(code, granted):
-    stream = tm.TuyaMobileMQTT.__new__(tm.TuyaMobileMQTT)
-    stream._params = SimpleNamespace(sub_topic="t")
+    stream = tm.TuyaMobileMQTT(SimpleNamespace(sub_topic="t"), on_pose=lambda *a: None)
     stream._handle_subscribe(None, None, 1, [ReasonCode(PacketTypes.SUBACK, identifier=code)])
     assert stream.subscribed is granted
 

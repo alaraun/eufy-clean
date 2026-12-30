@@ -440,17 +440,23 @@ class TuyaMapStorage:
         return map_version_token(entries, map_id)
 
     async def async_fetch_map(
-        self, device_id: str, map_id: int | None = None
+        self, device_id: str, map_id: int | None = None, pushed_path: str | None = None
     ) -> TuyaMap | None:
-        """Download and parse the device's current map, or None."""
-        entries = await self._list_files(device_id)
-        path = choose_map_path(entries, map_id)
+        """Download and parse the device's current map, or None.
+
+        ``pushed_path`` is a file the robot announced; the listing is not read then.
+        """
+        entries = [] if pushed_path else await self._list_files(device_id)
+        path = pushed_path or choose_map_path(entries, map_id)
         unlisted = path is None
+        if pushed_path:
+            # Announced once: a lapsed token would lose the file.
+            self._invalidate_config()
 
         config = await self._get_config(device_id)
         if config is None:
             _LOGGER.debug("No storage credentials; cannot download %s", path)
-            if unlisted:
+            if unlisted or pushed_path:
                 _LOGGER.warning("map test: no storage credentials")
             return None
         if path is None:
@@ -463,8 +469,8 @@ class TuyaMapStorage:
             # The current map is not always listed.
             path = f"{config.common_path}/{_LAYOUT_SUFFIX}"
 
-        url = _sigv4_presign(config, path)
         try:
+            url = _sigv4_presign(config, path)
             async with self._websession.get(url, timeout=_DOWNLOAD_TIMEOUT) as resp:
                 if unlisted or resp.status != 200:
                     _LOGGER.warning("map test: map download HTTP %s", resp.status)
@@ -513,7 +519,8 @@ class TuyaMapStorage:
             )
 
         # Off the listing already in hand: no second file-list call.
-        self.last_map_version = map_version_token(entries, map_id)
+        if pushed_path is None:
+            self.last_map_version = map_version_token(entries, map_id)
         _LOGGER.debug(
             "Fetched map %d for %s from %s: %d rooms",
             parsed.map_id, device_id, path, len(parsed.rooms),

@@ -113,6 +113,7 @@ from .api.tuya_mqtt import (
     decode_room_polygons,
     decode_virtual_walls,
     mmi_frame_body,
+    pushed_map_path,
     random_device_id44,
     record_count,
 )
@@ -570,6 +571,10 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._legacy_room_polygons: dict[int, list[tuple[int, int]]] = {}
         # Off the stream; ts is wall-clock, vs the blob mtime.
         self._legacy_room_names: dict[int, str] = {}
+        # A map file announced while another one was loading.
+        self._pushed_map_path: str | None = None
+        self._announced_map_logged: tuple[list[int], int, int, int] | None = None
+        self._device_protocols_logged: set[int | None] = set()
         self._legacy_room_custom: dict[int, dict[str, int]] = {}
         self._legacy_rooms_ts: float = 0.0
         # Blob tag 9 / live 0x71; None until either has said.
@@ -1507,7 +1512,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._rerender_map()
         return True
 
-    async def async_refresh_legacy_map(self, map_id: int | None = None) -> bool:
+    async def async_refresh_legacy_map(
+        self, map_id: int | None = None, pushed_path: str | None = None
+    ) -> bool:
         """Fetch this legacy device's map from Tuya cloud storage."""
         if self._ensure_map_storage() is None:
             if self.api_type == "legacy":
@@ -1517,24 +1524,87 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         # The guard must span the INSTALL too, or a concurrent trigger installs
         # the older blob under the newer version.
         if self._map_refresh_in_progress:
+            self._pushed_map_path = pushed_path or self._pushed_map_path
             return False
         self._map_refresh_in_progress = True
         try:
-            installed = await self._async_install_legacy_map(map_id)
+            installed = await self._async_install_legacy_map(map_id, pushed_path)
         finally:
             self._map_refresh_in_progress = False
+            waiting, self._pushed_map_path = self._pushed_map_path, None
+            if waiting:
+                self._load_pushed_map(waiting)
+        if pushed_path:
+            return installed
         # Several slow requests: the map is shown before them, and they do not hold
         # up another refresh.
         if installed and not self._map_has_layers and is_x8_hybrid(self.device_model):
             await self._async_read_cloud_layers()
         return installed
 
-    async def _async_install_legacy_map(self, map_id: int | None) -> bool:
+    def _on_device_message_threadsafe(self, message: dict[str, Any] | None) -> None:
+        """paho network-thread callback -> marshal onto the event loop."""
+        self.hass.loop.call_soon_threadsafe(self._on_device_message, message)
+
+    @callback
+    def _on_device_message(self, message: dict[str, Any] | None) -> None:
+        """Load the map file the robot announces; other messages are not used."""
+        protocol = message.get("protocol") if message is not None else None
+        if not isinstance(protocol, int):
+            protocol = None
+        if protocol not in self._device_protocols_logged:
+            self._device_protocols_logged.add(protocol)
+            _LOGGER.warning(
+                "map test: device message %s",
+                "not readable" if protocol is None else protocol,
+            )
+        path = pushed_map_path(message) if message is not None else None
+        if path is not None:
+            self._load_pushed_map(path)
+
+    def _load_pushed_map(self, path: str) -> None:
+        self._spawn(self.async_refresh_legacy_map(pushed_path=path), "pushed_map")
+
+    def _remember_announced_layers(self, tuya_map: TuyaMap) -> None:
+        """Hold names and zones of an announced file; a later file can lack them.
+
+        The file can be older than the last save or live frame: a known kind of
+        zone stays, and none counts as known from a file.
+        """
+        names = tuya_map.room_names
+        if names:
+            self._legacy_room_names = names
+            self._legacy_rooms_ts = time.time()
+            self._cloud_channels.discard(MMI_ROOM_NAME)
+        for channel, shapes in (
+            (MMI_FORBIDDEN_ZONES, tuya_map.forbidden_zones),
+            (MMI_BAN_MOP_ZONES, tuya_map.ban_mop_zones),
+            (MMI_VIRTUAL_WALL, tuya_map.virtual_walls),
+        ):
+            if shapes and channel not in self._live_layers.known:
+                self.remember_live_restricted_geometry(
+                    channel, [list(zip(s[::2], s[1::2], strict=True)) for s in shapes]
+                )
+                self._cloud_channels.discard(channel)
+        found = (
+            sorted(names), len(tuya_map.forbidden_zones),
+            len(tuya_map.ban_mop_zones), len(tuya_map.virtual_walls),
+        )
+        if found != self._announced_map_logged:
+            self._announced_map_logged = found
+            _LOGGER.warning(
+                "map test: announced map file: names for rooms %s, %d no-go, %d no-mop,"
+                " %d walls", *found,
+            )
+
+    async def _async_install_legacy_map(
+        self, map_id: int | None, pushed_path: str | None = None
+    ) -> bool:
         """Download and install one legacy map blob. Serialised by its caller."""
         storage = self._map_storage
         if storage is None:
             return False
-        tuya_map = await storage.async_fetch_map(self.device_id, map_id)
+        tuya_map = await storage.async_fetch_map(self.device_id, map_id, pushed_path)
         if tuya_map is None or self._is_closing():
             return False
         if (
@@ -1566,6 +1636,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._map_has_layers = tuya_map.has_layers
         self._map_version = storage.last_map_version
         self._set_map_data(map_data)
+        if pushed_path and not tuya_map.has_layers:
+            self._remember_announced_layers(tuya_map)
         # The blob has no outlines; a re-fetch would drop the stream's.
         self._apply_legacy_room_polygons()
         # ...and can be older than the zones just edited.
@@ -1686,6 +1758,13 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 on_meta=self._on_legacy_meta_threadsafe,
                 on_frame=self._log_live_frame if self._logs_map_test else None,
                 on_connect_result=self._on_tuya_mqtt_connect_threadsafe,
+                # Only this family stores its map in a file no listing shows.
+                device_topic=(
+                    f"smart/mb/in/{self.device_id}"
+                    if self._local_key and is_x8_hybrid(self.device_model) else None
+                ),
+                local_key=self._local_key or "",
+                on_device_message=self._on_device_message_threadsafe,
             )
             self._tuya_mqtt.start()
         if self._map_keepalive_cancel is None:

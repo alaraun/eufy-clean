@@ -295,8 +295,11 @@ class TuyaMapStorage:
         run_in_executor: Any | None = None,
         y_up: bool = False,
         top_down: bool = False,
+        current_only: bool = False,
     ) -> None:
         self._client = client
+        # The listed files are saved maps, never the one in use.
+        self._current_only = current_only
         # How to read an old-header file.
         self._parse = partial(parse_map_blob, y_up=y_up, top_down=top_down)
         self._websession = websession
@@ -434,10 +437,27 @@ class TuyaMapStorage:
 
         None means "unknown" (empty listing or no map object), not "unchanged".
         """
+        if self._current_only:
+            return None
         entries = await self._list_files(device_id)
         if not entries:
             return None
         return map_version_token(entries, map_id)
+
+    async def async_fetch_saved_map(self, device_id: str, map_id: int) -> TuyaMap | None:
+        """The robot's saved copy of map ``map_id``; it can be older than the map in use."""
+        path = choose_map_path(await self._list_files(device_id), map_id)
+        if path is None or path.endswith(_LAYOUT_SUFFIX):
+            _LOGGER.warning("map test: saved map: none listed")
+            return None
+        config = await self._get_config(device_id)
+        if config is None:
+            return None
+        saved = await self._load(device_id, config, path, "saved map")
+        if saved is not None and saved.map_id != map_id:
+            _LOGGER.warning("map test: saved map: not of the map in use")
+            return None
+        return saved
 
     async def async_fetch_map(
         self, device_id: str, map_id: int | None = None, pushed_path: str | None = None
@@ -446,7 +466,8 @@ class TuyaMapStorage:
 
         ``pushed_path`` is a file the robot announced; the listing is not read then.
         """
-        entries = [] if pushed_path else await self._list_files(device_id)
+        listed = not pushed_path and not self._current_only
+        entries = await self._list_files(device_id) if listed else []
         path = pushed_path or choose_map_path(entries, map_id)
         unlisted = path is None
         if pushed_path:
@@ -460,21 +481,42 @@ class TuyaMapStorage:
                 _LOGGER.warning("map test: no storage credentials")
             return None
         if path is None:
-            _LOGGER.warning(
-                "map test: %d listed files, none a map; storage path %s",
-                len(entries), "given" if config.common_path else "missing",
-            )
+            if listed:
+                _LOGGER.warning("map test: %d listed files, none a map", len(entries))
             if not config.common_path:
+                _LOGGER.warning("map test: no storage path")
                 return None
             # The current map is not always listed.
             path = f"{config.common_path}/{_LAYOUT_SUFFIX}"
 
+        parsed = await self._load(
+            device_id, config, path, "announced map" if pushed_path else "map"
+        )
+        if parsed is None:
+            return None
+        if unlisted:
+            _LOGGER.warning(
+                "map test: map loaded, room id/cells %s",
+                [(room.id, room.cell_count) for room in parsed.rooms],
+            )
+        # Off the listing already in hand: no second file-list call.
+        if pushed_path is None:
+            self.last_map_version = map_version_token(entries, map_id)
+        _LOGGER.debug(
+            "Fetched map %d for %s from %s: %d rooms",
+            parsed.map_id, device_id, path, len(parsed.rooms),
+        )
+        return parsed
+
+    async def _load(
+        self, device_id: str, config: StorageConfig, path: str, what: str
+    ) -> TuyaMap | None:
+        """Download and parse one map file; ``what`` names it in the log."""
         try:
             url = _sigv4_presign(config, path)
             async with self._websession.get(url, timeout=_DOWNLOAD_TIMEOUT) as resp:
-                if unlisted or resp.status != 200:
-                    _LOGGER.warning("map test: map download HTTP %s", resp.status)
                 if resp.status != 200:
+                    _LOGGER.warning("map test: %s download HTTP %s", what, resp.status)
                     _LOGGER.debug(
                         "Map download for %s returned HTTP %s", device_id, resp.status
                     )
@@ -496,33 +538,18 @@ class TuyaMapStorage:
                 blob = bytes(body)
                 _LOGGER.debug("Map file: %d bytes, header %s", len(blob), _header_hex(blob))
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("map test: map download failed: %s", _error_name(err))
+            _LOGGER.warning("map test: %s download failed: %s", what, _error_name(err))
             _LOGGER.debug("Map download for %s failed: %s", device_id, err)
             return None
 
         try:
             # Grid-sized pure Python plus a decompressor: not on the loop.
             if self._run_in_executor is not None:
-                parsed = await self._run_in_executor(self._parse, blob)
-            else:
-                parsed = self._parse(blob)
+                return await self._run_in_executor(self._parse, blob)
+            return self._parse(blob)
         except TuyaMapError as err:
             _LOGGER.debug("Map blob for %s is unparsable: %s", device_id, err)
             _LOGGER.warning(
-                "map test: map file not readable: %s, header %s", err, _header_hex(blob)
+                "map test: %s file not readable: %s, header %s", what, err, _header_hex(blob)
             )
             return None
-        if unlisted:
-            _LOGGER.warning(
-                "map test: map loaded, room id/cells %s",
-                [(room.id, room.cell_count) for room in parsed.rooms],
-            )
-
-        # Off the listing already in hand: no second file-list call.
-        if pushed_path is None:
-            self.last_map_version = map_version_token(entries, map_id)
-        _LOGGER.debug(
-            "Fetched map %d for %s from %s: %d rooms",
-            parsed.map_id, device_id, path, len(parsed.rooms),
-        )
-        return parsed

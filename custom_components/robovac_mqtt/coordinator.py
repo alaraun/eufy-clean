@@ -571,6 +571,8 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._legacy_room_polygons: dict[int, list[tuple[int, int]]] = {}
         # Off the stream; ts is wall-clock, vs the blob mtime.
         self._legacy_room_names: dict[int, str] = {}
+        # The names last taken from a saved copy of the map.
+        self._saved_names: dict[int, str] = {}
         # A map file announced while another one was loading.
         self._pushed_map_path: str | None = None
         self._announced_map_logged: tuple[list[int], int, int, int] | None = None
@@ -1482,6 +1484,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 run_in_executor=self.hass.async_add_executor_job,
                 y_up=self._has_y_up_map,
                 top_down=is_x8_hybrid(self.device_model) and not self._has_y_up_map,
+                current_only=is_x8_hybrid(self.device_model),
             )
         return self._map_storage
 
@@ -1612,6 +1615,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             and storage.last_map_version is None
             and self._map_data is not None
             and self._map_version
+            and not is_x8_hybrid(self.device_model)
         ):
             _LOGGER.debug(
                 "%s: kept the listed map over a file without names and zones",
@@ -2031,17 +2035,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 names = decode_room_names(body)
                 if not live:
                     names = self._only_mapped_rooms(names)
-                # Room id 0 is real: test the dict, not a key's truthiness.
-                if names:
-                    self._legacy_room_names = names
-                    self._legacy_rooms_ts = time.time()
-                    if names != self._map_data.room_names:
-                        self._map_data.room_names = names
-                        _LOGGER.debug("legacy meta: %d live room names for %s",
-                                      len(names), self.device_name)
-                        self._notify_map_geometry()
-                    # The map layer is not the room LIST; renames reach both.
-                    self._apply_legacy_rooms()
+                self._take_room_names(self._map_data, names)
             elif channel == MMI_CUSTOM_ROOM:
                 custom = decode_room_custom(body)
                 complete = len(custom) == record_count(body)
@@ -2154,6 +2148,20 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             return self.legacy_custom_clean_enabled is not None
         return channel in self._legacy_live_geometry
 
+    def _take_room_names(self, md: MapData, names: dict[int, str]) -> None:
+        """Hold ``names`` and show them; an empty table changes nothing."""
+        # Room id 0 is real: test the dict, not a key's truthiness.
+        if not names:
+            return
+        self._legacy_room_names = names
+        self._legacy_rooms_ts = time.time()
+        if names != md.room_names:
+            md.room_names = names
+            _LOGGER.debug("%s: %d room names", self.device_name, len(names))
+            self._notify_map_geometry()
+        # The map layer is not the room LIST; renames reach both.
+        self._apply_legacy_rooms()
+
     def _only_mapped_rooms[V](self, table: dict[int, V]) -> dict[int, V]:
         """``table`` without rooms that are not on the map."""
         return {rid: value for rid, value in table.items() if rid in self._mapped_rooms}
@@ -2212,6 +2220,42 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 "placed" if md.dock_pixel is not None else "missing",
                 "placed" if self._robot_pixel is not None else "missing",
             )
+        if map_id is not None and not layers.get(MMI_ROOM_NAME):
+            await self._async_read_saved_names(storage, map_id)
+
+    def _wants_saved_names(self) -> bool:
+        """Whether the map has no names, or only those of a saved copy."""
+        held = self._map_data.room_names if self._map_data else {}
+        return not self._holds_live_layer(MMI_ROOM_NAME) and (
+            not held or held == self._only_mapped_rooms(self._saved_names)
+        )
+
+    async def _async_read_saved_names(self, storage: TuyaMapStorage, map_id: int) -> None:
+        """Take the room names of the saved copy of the map, if nothing else has any."""
+        if not self._wants_saved_names():
+            return
+        saved = await storage.async_fetch_saved_map(self.device_id, map_id)
+        md = self._map_data
+        if (
+            saved is None
+            or md is None
+            or self._is_closing()
+            or map_id != self._blob_map_id
+            or not self._wants_saved_names()
+        ):
+            return
+        names = self._only_mapped_rooms(saved.room_names)
+        if self._logs_map_test:
+            _LOGGER.warning(
+                "map test: saved map: names for rooms %s, %d no-go, %d no-mop, %d walls",
+                sorted(names), len(saved.forbidden_zones), len(saved.ban_mop_zones),
+                len(saved.virtual_walls),
+            )
+        if names:
+            self._cloud_channels.add(MMI_ROOM_NAME)
+            self._saved_names = names
+            self._take_room_names(md, names)
+            self._rerender_map()
 
     def _drop_room_settings(self, keep: Container[int] = ()) -> None:
         """Unset suction, water and passes of the rooms; the caller merges ``keep``."""
@@ -5179,6 +5223,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             "rotation": self._legacy_rotation,
             "rooms_ts": self._legacy_rooms_ts,
             "room_names": {str(k): v for k, v in self._legacy_room_names.items()},
+            "saved_names": {str(k): v for k, v in self._saved_names.items()},
             "room_custom": {str(k): dict(v) for k, v in self._legacy_room_custom.items()},
             "custom_enabled": self.legacy_custom_clean_enabled,
             "cloud_channels": sorted(self._cloud_channels),
@@ -5198,6 +5243,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         self._legacy_rooms_ts = live.get("rooms_ts") or 0.0
         self._legacy_room_names = {
             int(k): v for k, v in (live.get("room_names") or {}).items()
+        }
+        self._saved_names = {
+            int(k): v for k, v in (live.get("saved_names") or {}).items()
         }
         self._legacy_room_custom = {
             int(k): dict(v) for k, v in (live.get("room_custom") or {}).items()

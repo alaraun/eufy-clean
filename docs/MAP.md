@@ -92,10 +92,14 @@ No datapoint carries the map. The map lives as an object in Tuya cloud storage, 
 2. `smartlife.m.dev.storage.config.get` — obtain short-lived S3 credentials;
 3. a SigV4 presigned `GET` for the object itself.
 
-Some robots (the X8 and X8 Hybrid) list no map file. For them the object is the fixed
-path `<common>/layout/lay.bin`, where `<common>` comes with the storage credentials.
+For the X8 and X8 Hybrid the map in use is the fixed path `<common>/layout/lay.bin`, where
+`<common>` comes with the storage credentials, as in the eufy app. The files they list are
+saved maps, which can be older. Other robots fall back to that path when they list no map.
 Such a file has no version to compare, so it is downloaded again at start and after
-each clean. It never replaces a listed map that is already held.
+each clean. On those other robots it never replaces a listed map that is already held.
+
+A saved map starts with 64 bytes of text, `<start>_<end>_<minutes>_<area>_<map length>_<trail
+length>_` padded with zeros, then holds the map and the trail (verified on a T2266).
 
 Both API calls are undocumented and their field names are unstable, so lookups accept
 every known alias and the whole path degrades cleanly to "no map" rather than raising.
@@ -113,7 +117,7 @@ every known alias and the whole path degrades cleanly to "no map" rather than ra
 
 The X8's file has no magic: its header starts at byte 0 and also holds the dock, and its
 rows are stored in the opposite order (not on the EV models). Its trailer can be empty and
-starts right after the grid. Names, zones, walls and room settings then come from three
+starts right after the grid. Names, zones, walls and room settings then come from these
 other places:
 
 - the live stream (below), kept in `.storage`, because a parked robot does not send them
@@ -121,7 +125,9 @@ other places:
 - a map file the robot announces (*Announced map files*), kept in the same way;
 - the cloud's copy, `tuya.m.device.media.detail` with a channel number of the stream as
   `mapId` and the `subRecordId` of `tuya.m.device.media.latest`. It fills only what the
-  robot itself has not sent, and never counts as known for a save (see *Map operations*).
+  robot itself has not sent, and never counts as known for a save (see *Map operations*);
+- room names only: the listed saved copy of the same map id, when neither the map file nor
+  one of the others has any. That an X8 stores names there is not verified.
 
 ### Announced map files
 
@@ -130,8 +136,9 @@ MQTT topic `smart/mb/in/<device_id>`, encrypted with the device's local key (ver
 AES-ECB with a CRC32, version 2.3: AES-GCM), as protocol 601 with the storage path in
 `data.mapPath`. `api/tuya_mqtt.py` reads it on the connection of the live stream, for the
 X8 and X8 Hybrid only. If the broker drops the connection over this topic, the next one
-goes without it. Version 2.3 and the access to the topic are verified on a T2266; version
-2.2 and protocol 601 are declared from the eufy app, not verified on hardware.
+goes without it. Version 2.3 and the access to the topic are verified on a T2266, protocol
+601 on a T2261 (one sample, at the start of a clean, its file held no names or zones);
+version 2.2 is declared from the eufy app, not verified on hardware.
 
 Names in an announced file replace those held. Its zones and walls do so only while that
 kind is not known, because the file can be older than the last save. They are shown but
@@ -163,7 +170,7 @@ including at the *start* of a clean, not only after one. Loading another map is 
 on DPS 124 (`loadMap`), but the file can follow later. The coordinator therefore:
 
 - compares the stored file's modification time and name at startup, and polls them after
-  the robot stops;
+  the robot stops; a file without them, as on the X8, is downloaded each time;
 - repeats a first download that failed at most every five minutes, and caps consecutive
   failed checks, so a broken map cannot turn into a login storm;
 - keeps the map id with the stored map, and downloads again when a stored map has none.

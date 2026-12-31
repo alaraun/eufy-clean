@@ -350,7 +350,7 @@ async def test_each_announced_file_gets_fresh_credentials_and_one_log_line(make_
 async def test_a_path_that_cannot_be_signed_loads_nothing(make_robot, caplog):
     robot, stream = await robot_with_stream(make_robot)
     await announce(robot, stream, announcement("/\ud800"))
-    assert "map test: map download failed: UnicodeEncodeError" in logged(caplog)
+    assert "map test: announced map download failed: UnicodeEncodeError" in logged(caplog)
 
 
 @pytest.mark.parametrize("failed", [True, False])

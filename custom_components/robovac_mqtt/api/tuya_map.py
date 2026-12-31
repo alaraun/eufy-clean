@@ -11,6 +11,7 @@ cell whose id is ``cell // 4`` (room 0 reads 0, room 1 reads 4, ...).
 from __future__ import annotations
 
 import logging
+import re
 import struct
 from collections import Counter
 from dataclasses import dataclass, field
@@ -32,6 +33,8 @@ HEADER_LEN = 24
 
 # Clean-record files carry this much NUL-padded ASCII before the magic.
 RECORD_HEADER_LEN = 64
+# That text: start, end, minutes, area, then the lengths of the map and of the trail.
+_RECORD_HEADER_RE = re.compile(rb"(?:\d{1,10}_){4}(\d{1,8})_(\d{1,8})(?=[_\0])")
 
 # Grid sentinels (as signed bytes).
 CELL_UNMAPPED = -1
@@ -369,6 +372,11 @@ def parse_map_blob(
     """
     offset = data.find(MAGIC, 0, RECORD_HEADER_LEN + len(MAGIC))
     legacy_header = offset < 0
+    record = _RECORD_HEADER_RE.match(data[:RECORD_HEADER_LEN])
+    if legacy_header and record and (y_up or top_down):
+        # The trail follows the map and ends the file.
+        end = len(data) - int(record[2])
+        data = data[end - int(record[1]) : end]
     if legacy_header and len(data) < HEADER_LEN:
         raise TuyaMapError("not a Tuya map blob (no '0pam' magic)")
     body = data if legacy_header else data[offset:]

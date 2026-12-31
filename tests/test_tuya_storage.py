@@ -742,3 +742,13 @@ async def test_the_layers_are_asked_for_the_latest_record(latest, asked):
     await storage.async_map_layers("dev1")
     details = [call.kwargs["data"] for call in storage._client.request.call_args_list[1:]]
     assert {detail["subRecordId"] for detail in details} == {asked}
+
+
+@pytest.mark.parametrize("time", ["bad", "1e3", [1], {"a": 1}, float("inf"), float("nan")])
+def test_a_time_that_is_no_number_falls_back_to_the_name(time):
+    items = [
+        {"file": f"{PREFIX}/300-show_map_7", "time": time},
+        {"file": f"{PREFIX}/100-show_map_7", "time": 200},
+    ]
+    assert choose_map_path(items, 7) == f"{PREFIX}/300-show_map_7"
+    assert map_version_token(items, 7) == f"300:{PREFIX}/300-show_map_7"

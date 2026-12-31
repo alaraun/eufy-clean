@@ -1662,6 +1662,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         # The cloud's copy can name a room that has been merged since.
         if MMI_ROOM_NAME in self._cloud_channels:
             self._legacy_room_names = self._only_mapped_rooms(self._legacy_room_names)
+            self._saved_names = self._only_mapped_rooms(self._saved_names)
         if MMI_CUSTOM_ROOM in self._cloud_channels:
             self._legacy_room_custom = self._only_mapped_rooms(self._legacy_room_custom)
         if self._live_rooms_are_newer_than_blob():
@@ -2035,6 +2036,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 names = decode_room_names(body)
                 if not live:
                     names = self._only_mapped_rooms(names)
+                if names:
+                    # The same names can come from here and from a saved copy.
+                    self._saved_names = {}
                 self._take_room_names(self._map_data, names)
             elif channel == MMI_CUSTOM_ROOM:
                 custom = decode_room_custom(body)
@@ -2297,6 +2301,7 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             if learned_at < since or channel in self._cloud_channels
         }
         self._cloud_channels.clear()
+        self._saved_names = {}
         for channel in stale:
             del self._legacy_live_geometry[channel]
         self._live_layers.forget(frozenset(stale))

@@ -73,6 +73,15 @@ def test_wrong_lengths_are_refused(head):
         parse_map_blob(head.ljust(64, b"\0") + old_header_blob(ROWS)[:40], y_up=True)
 
 
+def test_a_map_longer_than_the_file_is_refused():
+    body = old_header_blob(ROWS, origin=ORIGIN)
+    size = 64 + len(body) + len(TRAIL)
+    for claimed in range(size - len(TRAIL) - 5, 2 * size):
+        head = b"1_2_3_4_%d_%d_" % (claimed, len(TRAIL))
+        with pytest.raises(TuyaMapError, match="shorter than its text"):
+            parse_map_blob(head.ljust(64, b"\0") + body + TRAIL, y_up=True)
+
+
 def test_only_the_x8_skips_the_text():
     assert parse_map_blob(saved_file(), top_down=True).map_id == 7
     with pytest.raises(TuyaMapError):
@@ -281,7 +290,7 @@ async def test_the_same_names_sent_live_end_the_saved_copy(make_robot):
     serve(robot, saved=saved_file(bytes([6, 2, 0, 7]) + b"Attic" + bytes([1, 6]) + b"Barn"))
     await robot.async_ensure_legacy_map()
     push(await stream_for(robot), tm.MMI_ROOM_NAME, _NAMES)
-    assert robot._map_data.room_names == robot._saved_names == {0: "Attic", 1: "Barn"}
+    assert robot._map_data.room_names == {0: "Attic", 1: "Barn"}
     serve(robot, saved=saved_file(GREEN))
     await robot.async_refresh_legacy_map()
     assert names_of(robot) == ["Attic", "Barn"]
@@ -307,3 +316,53 @@ async def test_a_later_copy_is_used_after_a_room_is_gone(make_robot):
     serve(robot, current=one_room, saved=saved_file(GREEN))
     await robot.async_refresh_legacy_map()
     assert names_of(robot) == ["Green"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cloud_read_does_not_bring_the_saved_copy_back(make_robot):
+    robot = make_robot("T2261")
+    serve(robot, saved=saved_file(bytes([6, 2, 0, 7]) + b"Attic" + bytes([1, 6]) + b"Barn"))
+    await robot.async_ensure_legacy_map()
+    for layers in ({tm.MMI_ROOM_NAME: _NAMES}, {}):
+        serve(robot, saved=saved_file(GREEN))
+        robot._map_storage.async_map_layers = AsyncMock(return_value=layers)
+        await robot.async_refresh_legacy_map()
+        assert names_of(robot) == ["Attic", "Barn"]
+
+
+@pytest.mark.asyncio
+async def test_a_cloud_table_without_names_does_not_block_a_later_copy(make_robot):
+    robot = make_robot("T2261")
+    serve(robot, saved=saved_file())
+    await robot.async_ensure_legacy_map()
+    serve(robot, saved=saved_file(GREEN))
+    for layers, first in (({tm.MMI_ROOM_NAME: b"\x00"}, "Den"), ({}, "Green")):
+        robot._map_storage.async_map_layers = AsyncMock(return_value=layers)
+        await robot.async_refresh_legacy_map()
+        assert names_of(robot)[0] == first
+
+
+@pytest.mark.asyncio
+async def test_another_map_with_the_same_names_keeps_its_own(make_robot):
+    robot = make_robot("T2261")
+    serve(robot, saved=saved_file())
+    await robot.async_ensure_legacy_map()
+    other = (8).to_bytes(2, "big") + old_header_blob(ROWS, trailer=NAMES, origin=ORIGIN)[2:]
+    serve(robot, current=other, saved=saved_file(GREEN, map_id=8), listing=[
+        {"file": SAVED, "time": 5, "extend": "MAP_8"}
+    ])
+    await robot.async_refresh_legacy_map()
+    assert names_of(robot) == ["Den", "Hall"]
+
+
+@pytest.mark.asyncio
+async def test_a_room_that_returns_gets_its_name_again(make_robot):
+    robot = make_robot("T2261")
+    serve(robot, saved=saved_file())
+    await robot.async_ensure_legacy_map()
+    one_room = old_header_blob([b"\x00" * 40] * 40, origin=ORIGIN)
+    serve(robot, current=one_room, saved=b"\0" * 64)
+    await robot.async_refresh_legacy_map()
+    serve(robot, saved=saved_file())
+    await robot.async_refresh_legacy_map()
+    assert names_of(robot) == ["Den", "Hall"]

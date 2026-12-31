@@ -376,7 +376,10 @@ def parse_map_blob(
     if legacy_header and record and (y_up or top_down):
         # The trail follows the map and ends the file.
         end = len(data) - int(record[2])
-        data = data[end - int(record[1]) : end]
+        start = end - int(record[1])
+        if start < record.end():
+            raise TuyaMapError("saved map is shorter than its text says")
+        data = data[start:end]
     if legacy_header and len(data) < HEADER_LEN:
         raise TuyaMapError("not a Tuya map blob (no '0pam' magic)")
     body = data if legacy_header else data[offset:]

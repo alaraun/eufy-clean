@@ -209,6 +209,14 @@ def _file_entries(listing: Any) -> list[Any]:
     return []
 
 
+def _entry_time(value: Any) -> int:
+    """The time of a listed file; 0 when it is not a number."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _scan_map_entries(
     items: list[Any], map_id: int | None = None
 ) -> tuple[tuple[int, int, str] | None, str | None]:
@@ -226,7 +234,7 @@ def _scan_map_entries(
         item_map_id: int | None = None
 
         if isinstance(item, dict):
-            entry_time = int(item.get("time") or 0)
+            entry_time = _entry_time(item.get("time"))
             extend = item.get("extend") or ""
             if m := _EXTEND_MAP_RE.search(str(extend)):
                 item_map_id = int(m.group(1))
